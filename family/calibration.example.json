@@ -1,0 +1,11 @@
+{
+  "verified": false,
+  "perception_verified": false,
+  "gimbal_verified": false,
+  "body_verified": false,
+  "yaw_image_sign": 0,
+  "pitch_image_sign": 0,
+  "forward_sign": 0,
+  "max_measured_speed_m_s": 0,
+  "firmware": ""
+}

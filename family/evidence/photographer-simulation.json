@@ -1,0 +1,177 @@
+{
+  "simulation_only": true,
+  "robot_connected": false,
+  "robot_actions_sent": false,
+  "autonomous_capture_count": 2,
+  "events": [
+    {
+      "time_s": 0.0,
+      "phase": "compose",
+      "axes": {
+        "forward": 0.0,
+        "turn": 0.0,
+        "yaw": 0.14400000000000004,
+        "pitch": 4.4408920985006264e-17
+      },
+      "cue": "",
+      "capture": false,
+      "reason": "自主调整云台，让两人处于同一构图中"
+    },
+    {
+      "time_s": 1.0,
+      "phase": "reposition",
+      "axes": {
+        "forward": 0.12,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "",
+      "capture": false,
+      "reason": "远景中人物偏小，选择更近的受限机位"
+    },
+    {
+      "time_s": 1.2,
+      "phase": "settle",
+      "axes": {
+        "forward": 0.0,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "",
+      "capture": false,
+      "reason": ""
+    },
+    {
+      "time_s": 2.0,
+      "phase": "reposition",
+      "axes": {
+        "forward": 0.12,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "",
+      "capture": false,
+      "reason": "远景中人物偏小，选择更近的受限机位"
+    },
+    {
+      "time_s": 2.2,
+      "phase": "settle",
+      "axes": {
+        "forward": 0.0,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "",
+      "capture": false,
+      "reason": ""
+    },
+    {
+      "time_s": 3.0,
+      "phase": "reposition",
+      "axes": {
+        "forward": 0.12,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "",
+      "capture": false,
+      "reason": "远景中人物偏小，选择更近的受限机位"
+    },
+    {
+      "time_s": 3.2,
+      "phase": "settle",
+      "axes": {
+        "forward": 0.0,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "",
+      "capture": false,
+      "reason": ""
+    },
+    {
+      "time_s": 4.8,
+      "phase": "cue_pending",
+      "axes": {
+        "forward": 0.0,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "看一下我的镜头，好吗？",
+      "capture": false,
+      "reason": "稳定后适度引导，不在行驶时要求孩子配合"
+    },
+    {
+      "time_s": 6.8,
+      "phase": "wait_look",
+      "axes": {
+        "forward": 0.0,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "",
+      "capture": false,
+      "reason": ""
+    },
+    {
+      "time_s": 8.0,
+      "phase": "capture_pending",
+      "axes": {
+        "forward": 0.0,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "",
+      "capture": true,
+      "reason": "构图和机身已稳定，自动拍摄"
+    },
+    {
+      "time_s": 13.0,
+      "phase": "observe",
+      "axes": {
+        "forward": 0.0,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "",
+      "capture": false,
+      "reason": "等待值得留念的互动"
+    },
+    {
+      "time_s": 43.0,
+      "phase": "capture_pending",
+      "axes": {
+        "forward": 0.0,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "",
+      "capture": true,
+      "reason": "构图和机身已稳定，自动拍摄"
+    },
+    {
+      "time_s": 48.0,
+      "phase": "observe",
+      "axes": {
+        "forward": 0.0,
+        "turn": 0.0,
+        "yaw": 0.0,
+        "pitch": 0.0
+      },
+      "cue": "",
+      "capture": false,
+      "reason": "等待值得留念的互动"
+    }
+  ]
+}

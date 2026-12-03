@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="小贝在家的使用说明。了解 Beni 家庭摄影、家庭日志、互动、导航与 Mac 安装。">
+  <title>项目说明 · 小贝在家</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="project-guide">
+  <a class="skip-link" href="#guide-content">跳到主要内容</a>
+  <header class="guide-header">
+    <div class="guide-wrap guide-topbar">
+      <a class="guide-brand" href="#guide-content">
+        <img src="/beni-mascot.webp" width="28" height="28" alt="">
+        小贝在家
+      </a>
+      <a class="button secondary guide-button" href="/">打开控制台</a>
+    </div>
+  </header>
+  <main id="guide-content" class="guide-wrap">
+    <section class="guide-hero" aria-labelledby="guide-title">
+      <div>
+        <h1 id="guide-title">小贝在家</h1>
+        <p class="guide-deck">一个会取景、会聊天，也记得家庭日常的 Beni。</p>
+        <p>家人在客厅玩耍、拼装或展示作品时，Beni 可以自己找人、调整构图和保存留念。它用机身的摄像头、麦克风和扬声器在现场互动，Mac 负责理解画面、挑选片段和管理家庭记忆。</p>
+        <p>数据安全和隐私是本地大模型方案的出发点。小贝优先在家里的 Mac 上理解画面和声音，把家庭数据尽量留在家里。</p>
+        <p>项目面向不同国家和地区的家庭。用户可按本地可用性、语言效果和隐私需求选择不同厂商的模型，也可以全程使用本地模型进行对话。</p>
+        <div class="guide-actions">
+          <a class="button primary guide-button" href="#install">安装与启动</a>
+          <a class="button secondary guide-button" href="#records-guide">了解家庭记录</a>
+        </div>
+      </div>
+      <img class="guide-mascot" src="/beni-mascot.webp" width="144" height="144" alt="小贝在家的 Beni 形象">
+    </section>
+    <div class="guide-layout">
+      <nav class="guide-toc" aria-label="说明目录">
+        <a href="#start">第一次使用</a>
+        <a href="#records-guide">家庭记录</a>
+        <a href="#companion-guide">互动与记忆</a>
+        <a href="#guardian-guide">家庭卫士</a>
+        <a href="#navigation-guide">导航与配件</a>
+        <a href="#install">Mac 安装</a>
+        <a href="#data-guide">隐私与网络安全</a>
+      </nav>
+      <article class="guide-content">
+        <section id="start" class="guide-section">
+          <h2>第一次使用</h2>
+          <ol class="guide-steps">
+            <li><strong>连接设备</strong><p>在 Beni 官方 App 开启 SDK 功能，在「设置 → 关于」导入导出的凭据。机身凭据及模型配置保存在 <code>~/Library/Application Support/Beni@home/config.json</code>。让 Mac 与 Beni 处于可互通的家庭网络，然后在控制台点「连接 Beni」。</p></li>
+            <li><strong>开启预览</strong><p>点击「开启预览」查看镜头。单纯查看状态时可以关闭预览。图传、遥控和自动摄影各有独立入口。</p></li>
+            <li><strong>开始自动摄影</strong><p>在<a href="/#ai-capture">自动摄影</a>选择固定机位或已验证的跟拍方式。开始一轮后，小贝按画面里的活动和构图决定何时拍照、保留短片或继续观察。</p></li>
+          </ol>
+        </section>
+        <section id="records-guide" class="guide-section">
+          <h2>家庭记录</h2>
+          <div class="guide-pair">
+            <section class="guide-card">
+              <h3><a href="/#records-album">家庭相册</a></h3>
+              <p>保存选好的照片和短片。标题来自本机 AI 总结，短片按实际活动决定时长。</p>
+            </section>
+            <section class="guide-card">
+              <h3><a href="/#records-log">家庭日志</a></h3>
+              <p>记录检测到的房间、人物、活动、物体和疑似风险，也收录相册留念。每段日志录像 5 秒，点击缩略图可看大图。</p>
+            </section>
+          </div>
+          <p>两个页面都可选家庭成员，也可以输入「昨天大孩子在客厅玩积木的照片」。旧素材和身份未确认的记录可以手动标记人物。现场观察需先打开预览，观察期间小贝会在有关键变化时写入日志。</p>
+        </section>
+        <section id="companion-guide" class="guide-section">
+          <h2>互动与记忆</h2>
+          <p>完成机身音频授权后，可以对 Beni 说两遍唤醒名字。默认叫「小贝」。家长可在<a href="/#ai-companion">Beni 人设</a>调整角色、名字、音色和语速，在<a href="/#ai-skills">技能</a>启用天气、新闻、灯光表情，或用触发短语新建技能。</p>
+          <dl class="guide-definitions">
+            <div><dt>家庭记忆</dt><dd>全家共享的约定、习惯和往事。</dd></div>
+            <div><dt>个人记忆</dt><dd>每位成员的称呼、画像、爱好、交流偏好、家长嘱托和待办。身份确认后才使用对应档案。</dd></div>
+          </dl>
+          <p>可在<a href="/#ai-memory">记忆</a>查看、编辑和删除内容。</p>
+        </section>
+        <section id="navigation-guide" class="guide-section">
+          <h2>导航与配件</h2>
+          <p>在<a href="/#ai-household">导航</a>登记家庭地标并标定距离。小贝会区分「当前看见物品」与「上一次见到的位置」。去房门口送话要求核对地标、距离和停稳状态。</p>
+          <p>在<a href="/#ai-remote">配件</a>管理小方机和游戏手柄。小方机提供镜头预览、遥控与拍摄。标准手柄连接 Mac 后，需在控制台启用遥控并按住左肩键才接受摇杆输入。</p>
+        </section>
+        <section id="guardian-guide" class="guide-section">
+          <h2>家庭卫士</h2>
+          <p>在<a href="/#records-guardian">家庭记录 → 家庭卫士</a>选择巡检点，并先在导航中标定地标。打开预览后，可在网页开始检查，或对 Beni 说「启动家庭卫士」。机身语音启动需要已识别的成人。完成本人扫码绑定后，也可在个人微信 ClawBot 单聊发送这条指令。通过同样的入口可说或发送「退出家庭卫士」。</p>
+          <p>当前由家长移动 Beni。设备在指定地标附近停稳后，Mac 自动核对画面。疑似异常置于巡检记录上方，可打开现场照片。可在<a href="/#tool-notifications">设置 → 通知</a>绑定个人微信 ClawBot 并配置短信接收手机号。微信会话失效时，可在单聊重新发一条消息。</p>
+        </section>
+        <section id="install" class="guide-section">
+          <h2>Mac 安装</h2>
+          <p>安装向导适用于 Apple 芯片 Mac，可先安装和打开网页，再导入机器人凭据。</p>
+          <ol class="guide-steps">
+            <li><strong>运行安装向导</strong><p>在项目文件夹双击 <code>安装Beni.command</code>。按提示准备 Xcode 命令行工具和 Homebrew，再运行向导安装本地依赖。</p></li>
+            <li><strong>选择本地模型</strong><p>可以在安装时下载文字和视觉模型，也可以之后在<a href="/#ai-models">AI 设置</a>选择已安装的 Ollama 模型。语音互动还需要本机语音资源和机身音频授权。</p></li>
+            <li><strong>打开网页</strong><p>双击用户「应用程序」里的「Beni@home.app」，或在项目目录执行 <code>./启动Beni.command</code>。</p></li>
+          </ol>
+        </section>
+        <section id="data-guide" class="guide-section">
+          <h2>隐私与网络安全</h2>
+          <dl class="guide-definitions">
+            <div><dt>在家里处理</dt><dd>Mac 上的本地大模型负责图像理解、语音转写和选片。照片、短片、家庭日志、记忆和人脸声纹特征保存在 Mac。家庭记录的搜索也在本机完成。</dd></div>
+            <div><dt>由家长选择联网</dt><dd>启用外部对话或语音合成时，会向所选服务商发送问答、转写或待朗读的文字。天气和新闻访问其公开数据源。家庭卫士优先通过微信发异常摘要，微信渠道不可用时使用已启用的短信。只有绑定的微信账号主动请求具体异常，现场照片和已留存短片才会从 Mac 发往微信。</dd></div>
+            <div><dt>家庭访问边界</dt><dd>家庭控制台和模型服务只监听 Mac 本机。小方机配对后可通过 USB 或已配置的家庭 HTTPS 网关遥控。请在配件页管理和解除配对。</dd></div>
+          </dl>
+          <p><a href="/#ai-models">AI 设置</a>默认本地优先，复杂问题可使用配置好的云端模型。切换到「全本地」会暂停云端问答、语音合成、实时天气和新闻查询。异常通知在<a href="/#tool-notifications">通知设置</a>单独管理。</p>
+          <p>云端问答可选火山方舟、OpenAI、DeepSeek、Google Gemini 和阿里云百炼。账号、模型及可用地区以各服务商为准。</p>
+          <p>可在<a href="/#tool-about">设置 → 关于</a>查看项目版本。SDK 接入、固件或设备问题可联系 <a href="https://discord.gg/smcZyv5efa" target="_blank" rel="noopener noreferrer">Mondo 官方社区</a>。反馈连接问题时附上固件版本、出错阶段和时间。</p>
+        </section>
+      </article>
+    </div>
+  </main>
+</body>
+</html>

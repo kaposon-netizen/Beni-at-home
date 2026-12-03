@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "language": "zh-CN",
+  "sdk": {
+    "local_ip": "",
+    "pair_id": "",
+    "public_key": "",
+    "private_key": "",
+    "device_public_key": ""
+  },
+  "models": {
+    "mode": "hybrid",
+    "provider": "existing",
+    "local": "",
+    "vision": "",
+    "voice": "",
+    "cloud_model": "",
+    "cloud_voice": "",
+    "api_key": ""
+  },
+  "cloud_defaults": {
+    "enabled": false,
+    "model": "",
+    "voice_model": "",
+    "api_key": "",
+    "voice_tts": "",
+    "tts_app_id": "",
+    "tts_token": ""
+  }
+}

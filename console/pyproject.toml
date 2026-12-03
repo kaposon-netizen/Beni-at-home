@@ -1,0 +1,17 @@
+[project]
+name = "beni-console"
+version = "1.0.0"
+description = "Local Beni video and telemetry console"
+requires-python = ">=3.13"
+dependencies = [
+  "aiohttp>=3.11,<4",
+  "cryptography>=46",
+  "eclipse-zenoh>=1.6,<2",
+  "protobuf>=6,<8",
+]
+
+[project.optional-dependencies]
+navigation = [
+    "numpy>=2.5.5",
+    "opencv-python-headless>=5.1.0.95",
+]

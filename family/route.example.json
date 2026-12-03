@@ -1,0 +1,9 @@
+{
+  "description": "离线合成路线。地标 11 是走廊转角，地标 22 是哥哥房门停车点。",
+  "tags": [11, 22],
+  "observations": [
+    {"fresh": true, "tag": 11, "clearance": "clear", "at_waypoint": true},
+    {"fresh": true, "tag": 22, "clearance": "clear", "at_stop_point": true, "stationary": false},
+    {"fresh": true, "tag": 22, "clearance": "clear", "at_stop_point": true, "stationary": true}
+  ]
+}

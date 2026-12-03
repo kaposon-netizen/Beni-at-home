@@ -1,0 +1,1056 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Beni@home 小贝在家 · 家庭机器人控制台</title><link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <header class="console-header">
+    <div class="topbar">
+      <h1 class="sr-only">小贝在家</h1>
+      <a class="brand" href="#console" aria-label="Beni@home 小贝在家 · 家庭机器人控制台">
+        <span class="brandmark" aria-hidden="true"><img src="/beni-mascot.webp" alt="" width="32" height="32"></span>
+        <span class="brand-wordmark">
+          <span class="brand-name">小贝在家</span>
+          <span class="brand-context">Beni<span aria-hidden="true">@</span>home</span>
+        </span>
+      </a>
+      <nav class="site-nav" aria-label="页面导航">
+        <a href="#console" data-view="console" aria-current="page">控制台</a>
+        <a href="#records" data-view="album">家庭记录</a>
+        <a href="#ai" data-view="ai">AI 功能</a>
+        <a href="#games" data-view="games">游戏娱乐</a>
+        <a href="#tools" data-view="tools">设置</a>
+      </nav>
+      <div class="header-meta"><span id="address">读取地址…</span><span class="pill" id="connection">未连接</span></div>
+      <div class="header-actions">
+        <button id="language-toggle" class="button quiet" type="button" aria-label="Switch to English">English</button>
+        <button id="power-snapshot" class="button quiet" type="button">查一次电量</button>
+        <button id="connect" class="button primary">连接 Beni</button>
+      </div>
+    </div>
+    <div class="status-shelf">
+      <dl class="device-status" aria-label="机身状态">
+        <div><dt>电量</dt><dd><span id="battery">—<small>%</small></span><span class="battery-icon" aria-hidden="true"><span id="battery-fill"></span></span></dd></div>
+        <div><dt>模式</dt><dd id="mode">—</dd></div>
+        <div><dt>机身</dt><dd><span id="robot-state">—</span><span id="lock"></span></dd></div>
+        <div><dt>暂停</dt><dd id="pause">—</dd></div>
+        <div><dt>速度</dt><dd><span id="speed">—</span> <small>m/s</small></dd></div>
+        <div><dt>避障</dt><dd id="avoidance">—</dd></div>
+        <div><dt>障碍距离</dt><dd id="obstacle">未上报</dd></div>
+        <div class="capability-status"><dt>机身收音</dt><dd id="cap-hear">等待读取</dd></div>
+        <div class="capability-status"><dt>机身播报</dt><dd id="cap-speak">等待读取</dd></div>
+        <div class="capability-status"><dt>实时视觉</dt><dd id="cap-see">预览未开</dd></div>
+        <div class="capability-status"><dt>运动控制</dt><dd id="cap-move">等待连接</dd></div>
+        <div class="record-indicator"><dt class="sr-only">录像</dt><dd id="quick-record-state" role="status"></dd></div>
+      </dl>
+      <p id="home-task" hidden></p>
+    </div>
+    <div id="notice" role="status" aria-live="polite"></div>
+  </header>
+  <main id="main-content">
+    <div class="workspace" id="console-view">
+      <section class="video-section card" id="live-preview" aria-labelledby="preview-heading">
+        <div class="section-head"><h2 id="preview-heading"><span class="signal-dot" id="video-dot"></span>实时画面</h2><div class="preview-controls"><span id="video-format">等待视频</span><button id="preview" class="button secondary" disabled>开启预览</button></div></div>
+        <div class="video-stage" id="video-stage">
+          <video id="video" muted playsinline></video>
+          <div id="video-placeholder">
+            <div class="viewfinder" aria-hidden="true"><span></span></div>
+            <h3 id="video-title">预览未开启</h3><p id="video-hint">连接后可手动开启</p>
+          </div>
+          <div class="video-bottom"><span id="video-live">画面未接入</span><button type="button" id="fullscreen" aria-label="全屏查看画面" title="全屏查看画面"><span class="fullscreen-icon" aria-hidden="true"></span></button></div>
+        </div>
+        <div id="quick-capture">
+          <form data-sdk-form class="capture-actions" aria-label="快捷拍摄">
+            <div class="capture-buttons">
+              <button type="submit" class="button secondary" data-sdk="photo" disabled><span class="capture-icon capture-photo" aria-hidden="true"></span>拍照</button>
+              <button type="submit" class="button secondary" data-sdk="record_start" disabled><span class="capture-icon capture-record" aria-hidden="true"></span>开始录像</button>
+              <button type="submit" class="button secondary" data-sdk="record_stop" disabled><span class="capture-icon capture-stop" aria-hidden="true"></span>停止录像</button>
+            </div>
+            <div class="capture-links"><a href="#tool-diagnostics" class="text-link">设备诊断 ↗</a><a class="text-link capture-tool-link" href="#ai-capture">自动摄影 <span aria-hidden="true">↗</span></a><a class="text-link" href="#tool-camera">相机设置 <span aria-hidden="true">↗</span></a><a class="text-link pilot-jump" href="#pilot">遥控 <span aria-hidden="true">↓</span></a></div>
+          </form>
+          <p id="sdk-quick-feedback" class="sdk-feedback" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+      <section class="card pilot-panel" id="pilot" tabindex="0" aria-labelledby="pilot-heading">
+        <div class="section-head"><h2 id="pilot-heading">手动遥控</h2><span id="control-badge" class="chip">未启用</span></div>
+        <div class="pilot-actions"><button class="button secondary" id="control-arm" disabled>启用遥控</button><button class="button stop-button" id="halt" disabled>立即暂停 <kbd>Space</kbd></button></div>
+        <button id="confirm-manual-unplugged" class="button secondary" hidden>已拔线并离开座充，确认本次连接</button>
+        <p id="control-status" role="status" aria-live="polite">按住方向移动，松手归中。离开遥控区会停用。</p>
+        <div class="pilot-pads">
+          <div class="joystick-group">
+            <h3>底盘</h3>
+            <button type="button" class="joystick" id="drive-pad" aria-label="底盘八方向摇杆，键盘 W A S D" disabled>
+              <span id="drive-knob" class="joystick-knob" aria-hidden="true"></span>
+            </button>
+            <div class="joystick-shortcut" aria-hidden="true"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></div>
+          </div>
+          <div class="joystick-group">
+            <h3>云台</h3>
+            <button type="button" class="joystick" id="gimbal-pad" aria-label="云台摇杆，键盘方向键" disabled>
+              <span id="gimbal-knob" class="joystick-knob" aria-hidden="true"></span>
+            </button>
+            <div class="joystick-shortcut" aria-hidden="true"><kbd>↑</kbd><kbd>←</kbd><kbd>↓</kbd><kbd>→</kbd></div>
+          </div>
+        </div>
+        <div class="pose-actions"><button class="button secondary" id="stand" disabled>起身 <kbd>R</kbd></button><button class="button secondary" id="fold" disabled>收纳 <kbd>F</kbd></button></div>
+        <div class="drive-extra">
+          <div class="turn-setting">
+            <label for="turn-power" title="直行、边走边转和云台使用 20% 杆量。Esc 停用遥控。">原地转向杆量</label>
+            <select id="turn-power"><option value="0.2">20%</option><option value="0.3">30%</option><option value="0.35" selected>35%</option></select>
+          </div>
+          <div class="maneuvers" role="group" aria-labelledby="maneuvers-heading" aria-describedby="maneuver-status">
+            <h3 id="maneuvers-heading">跳跃与空翻</h3>
+            <div class="maneuver-buttons">
+              <button class="button secondary" data-maneuver="jump" disabled>跳跃</button>
+              <button class="button secondary" data-maneuver="long_jump" disabled>立定跳远</button>
+              <button class="button secondary" data-maneuver="flip_forward" disabled>前空翻</button>
+              <button class="button secondary" data-maneuver="flip_back" disabled>后空翻</button>
+              <button class="button secondary" data-maneuver="flip_left" disabled>左空翻</button>
+              <button class="button secondary" data-maneuver="flip_right" disabled>右空翻</button>
+            </div>
+            <p id="maneuver-status" role="status" aria-live="polite">请先连接 Beni。</p>
+          </div>
+        </div>
+      </section>
+    </div>
+    <section class="card page-panel household-tools" id="album-view" aria-label="家庭记录" hidden>
+      <div class="records-toolbar">
+        <nav class="records-nav" aria-label="家庭记录分类">
+          <a href="#records-album" id="records-album-tab">家庭相册</a>
+          <a href="#records-log" id="records-log-tab">家庭日志</a>
+          <a href="#records-guardian" id="records-guardian-tab">家庭卫士</a>
+        </nav>
+        <button class="text-button" id="refresh-gallery" type="button">刷新</button>
+      </div>
+      <form id="record-search-form" class="records-search" role="search" aria-label="搜索家庭记录">
+        <label for="records-member">家庭成员</label>
+        <select id="records-member"><option value="">全部成员</option><option value="unmarked">未标记人物</option></select>
+        <label for="records-query" class="sr-only">搜索内容</label>
+        <input id="records-query" type="search" maxlength="120" placeholder="例如 昨天大孩子在客厅玩积木的照片">
+        <button type="submit" class="button secondary">搜索</button>
+        <button type="button" id="records-clear" class="text-button" hidden>清除筛选</button>
+      </form>
+      <p id="records-search-status" class="muted" role="status"></p>
+      <p id="records-status" class="muted" role="status" hidden></p>
+      <div id="records-album-panel" aria-labelledby="records-album-tab"><div id="gallery" class="gallery"></div></div>
+      <div id="records-log-panel" aria-labelledby="records-log-tab" hidden>
+        <div class="journal-controls">
+          <p id="journal-status" class="muted" role="status">有新地点、人物、活动、物体或疑似风险时生成记录。每段日志短片 5 秒。</p>
+          <button type="button" id="journal-observation" class="button secondary">开始观察</button>
+        </div>
+        <div id="family-log"></div>
+      </div>
+      <section class="guardian-card" id="records-guardian-panel" aria-labelledby="records-guardian-tab" hidden>
+        <div class="guardian-toolbar">
+          <div class="row guardian-actions">
+            <button type="button" class="button primary" id="guardian-start" disabled>开始巡检</button>
+            <button type="button" class="button secondary" id="guardian-stop" disabled>退出家庭卫士</button>
+          </div>
+          <a href="#tool-notifications">通知设置</a>
+        </div>
+        <p id="guardian-status" role="status" class="muted">正在读取巡检状态…</p>
+        <details class="task-settings">
+          <summary>巡检路线</summary>
+          <p class="muted">先在<a href="#ai-household">导航</a>中标定地标。巡检时将 Beni 移到当前巡检点并停稳，Mac 会检查预览画面。</p>
+          <form id="guardian-form" class="studio-stack">
+            <div class="row"><label for="guardian-point">巡检点</label><select id="guardian-point" disabled></select>
+              <button type="button" id="guardian-add-point" class="button secondary" disabled>加到路线</button></div>
+            <ol id="guardian-route"></ol>
+            <div class="row"><button type="submit" class="button secondary" disabled>保存巡检路线</button><span id="guardian-config-result" role="status"></span></div>
+          </form>
+        </details>
+        <section class="guardian-history" aria-labelledby="guardian-warnings-heading">
+          <h3 id="guardian-warnings-heading">异常情况</h3>
+          <p id="guardian-warnings-empty" class="muted" hidden>暂无异常记录。</p>
+          <ol id="guardian-warnings" class="guardian-checks"></ol>
+        </section>
+        <section class="guardian-history" aria-labelledby="guardian-checks-heading">
+          <h3 id="guardian-checks-heading">巡检记录</h3>
+          <p id="guardian-checks-empty" class="muted" hidden>暂无巡检记录。</p>
+          <ol id="guardian-checks" class="guardian-checks"></ol>
+        </section>
+      </section>
+      <div class="records-pages" id="records-pages" hidden>
+        <button class="text-button" id="records-prev" type="button">上一页</button>
+        <span id="records-page"></span>
+        <button class="text-button" id="records-next" type="button">下一页</button>
+      </div>
+      <dialog id="record-media-dialog" class="record-media-dialog" aria-labelledby="record-media-title">
+        <div class="record-media-header">
+          <h2 id="record-media-title"></h2>
+          <form method="dialog"><button class="text-button" type="submit">关闭</button></form>
+        </div>
+        <div id="record-media-body"></div>
+        <a id="record-media-download" download hidden>保存原文件</a>
+      </dialog>
+      <dialog id="record-people-dialog" class="record-media-dialog record-people-dialog" aria-labelledby="record-people-title">
+        <form id="record-people-form">
+          <h2 id="record-people-title">标记人物</h2>
+          <fieldset id="record-people-options"><legend>画面里有哪些家庭成员？</legend></fieldset>
+          <p id="record-people-status" class="muted" role="status"></p>
+          <div class="row"><button class="button primary" type="submit">保存标记</button><button class="text-button" type="button" id="record-people-cancel">取消</button></div>
+        </form>
+      </dialog>
+    </section>
+    <section class="ai-layout" id="ai-view" aria-label="AI 功能" hidden>
+      <div class="card page-panel">
+        <h2 class="page-title">AI 功能</h2>
+      <section class="household-tools" id="tool-family" aria-label="AI 功能">
+        <nav class="family-tabs" aria-label="AI 功能分类">
+          <button type="button" class="button secondary selected" data-tab="models" aria-pressed="true"><strong>AI 设置</strong><span>本地与外部模型</span></button>
+          <button type="button" class="button secondary" data-tab="capture" aria-pressed="false"><strong>自动摄影</strong><span>构图与选片</span></button>
+          <button type="button" class="button secondary" data-tab="companion" aria-pressed="false"><strong>Beni 人设</strong><span>唤醒、角色与声音</span></button>
+          <button type="button" class="button secondary" data-tab="skills" aria-pressed="false"><strong>技能</strong><span>选择与新建</span></button>
+          <button type="button" class="button secondary" data-tab="memory" aria-pressed="false"><strong>记忆</strong><span>家庭与个人</span></button>
+          <button type="button" class="button secondary" data-tab="household" aria-pressed="false"><strong>导航</strong><span>地标、标定与路线</span></button>
+          <button type="button" class="button secondary" data-tab="remote" aria-pressed="false"><strong>配件</strong><span>游戏手柄与小方机</span></button>
+        </nav>
+        <div class="family-status"><span id="model-state"></span><span id="autonomy-state"></span></div>
+        <p id="family-notice" role="status" aria-live="polite"></p>
+        <section id="models" class="tab-panel">
+          <form id="ai-model-form" class="studio-stack">
+            <article class="card">
+              <h3>回答模式</h3>
+              <div class="studio-fields">
+                <label>文字与语音共用 <select name="mode" disabled>
+                  <option value="hybrid">本地 + 云端（默认）</option>
+                  <option value="local">全本地</option>
+                </select></label>
+              </div>
+              <p class="small" id="ai-routing-status" role="status">正在读取回答模式…</p>
+            </article>
+            <article class="card">
+              <h3>本地模型</h3>
+              <div class="studio-fields">
+                <label>文字问答模型 <select name="local" disabled><option>正在读取模型…</option></select></label>
+                <label>视觉模型 <select name="vision" disabled><option>正在读取模型…</option></select></label>
+                <label>语音问答模型 <select name="voice" disabled><option>正在读取模型…</option></select></label>
+              </div>
+              <p class="small">文字问答用于网页聊天。语音问答根据转写生成回复文字，可边生成边朗读。两个入口可以用同一个模型，音色在「Beni 人设」中设置。</p>
+              <p class="small" id="ai-local-effective" role="status"></p>
+            </article>
+            <article class="card" id="ai-cloud-card" hidden>
+              <h3>云端模型</h3>
+              <div class="studio-fields">
+                <label>服务商 <select name="provider"></select></label>
+              </div>
+              <dl class="compact" id="ai-cloud-effective" hidden>
+                <div><dt>文字问答模型</dt><dd id="ai-cloud-text"></dd></div>
+                <div><dt>语音问答模型</dt><dd id="ai-cloud-voice"></dd></div>
+              </dl>
+              <p class="muted" id="ai-cloud-status" role="status"></p>
+              <div class="studio-fields" id="ai-cloud-inputs" hidden>
+                <label>文字问答模型 <input name="cloud_model" maxlength="180" placeholder="服务商提供的模型或接入点 ID"></label>
+                <label>语音问答模型（可选） <input name="cloud_voice" maxlength="180" placeholder="沿用云端文字问答模型"></label>
+                <label id="ai-key-entry">API key <input type="password" name="api_key" maxlength="512" autocomplete="new-password"></label>
+              </div>
+              <div class="row" id="ai-key-status" hidden><span class="muted">API key 已保存</span><button type="button" class="text-button" id="ai-key-change">更换密钥</button></div>
+              <p class="small">走云端时会发送问题文字及回答所需的文字上下文。API key 保存在 Mac，录音、照片和视频在本机处理。</p>
+            </article>
+            <div class="row"><button type="submit" class="button primary" disabled>保存 AI 设置</button><span id="ai-model-result" role="status"></span></div>
+          </form>
+        </section>
+        <section id="capture" class="tab-panel" hidden>
+          <div class="capture-layout">
+            <aside>
+              <article class="card">
+                <h2>自动摄影</h2>
+                <label for="photo-mode">机位</label>
+                <select id="photo-mode"><option value="spotlight">孩子跟拍 · 云台锁定</option><option value="follow">机身跟随 · 成人测试</option><option value="fixed">固定机位 · 自动选片</option><option value="capture_only">随镜头留念 · 居中后保存</option><option value="yaw">仅转云台 · 快速留念</option><option value="mobile">移动机位 · 自动构图</option></select>
+                <div id="survey-options">
+                  <label for="spotlight-selection">锁定人物</label>
+                  <select id="spotlight-selection"><option value="id">按设备目标 ID 聚焦</option><option value="point">按画面位置聚焦</option></select>
+                  <label class="check"><input id="survey" type="checkbox"> 自主寻拍和风险提醒</label>
+                  <p class="small" id="survey-hint" hidden>开始后 Beni 会自行起身并小幅转动云台。请先清空起身空间，拔下充电线。</p>
+                  <label class="check" id="risk-voice-option" hidden><input id="risk-voice" type="checkbox"> 让 Beni 播报风险提醒</label>
+                </div>
+                <p id="mode-hint" class="muted"></p>
+                <p id="photo-gimbal-mode" class="small" hidden></p>
+                <div id="follow-composition" hidden>
+                  <label for="follow-layout">跟随构图</label>
+                  <select id="follow-layout"><option value="tail">尾随</option><option value="parallel">平行跟随</option></select>
+                  <label for="follow-distance">目标距离（米）</label>
+                  <input id="follow-distance" type="number" value="2" min="1.5" max="3" step="0.1" required>
+                  <label for="follow-angle">构图角度（°）</label>
+                  <input id="follow-angle" type="number" value="0" min="-45" max="45" step="1" required>
+                </div>
+                <label class="check" id="follow-confirmation" hidden><input id="follow-trial" type="checkbox"> 已拔掉充电线，测试区域已清空，成人持实体遥控器在场</label>
+                <label for="moment-strategy">挑选方式</label>
+                <select id="moment-strategy"><option value="guided" selected>智能留念 · 人物动作与构图</option><option value="scene">视觉模型 · 理解场景</option><option value="fast">快速留念 · 从短片选照片</option><option value="showcase" hidden>只拍展示作品</option></select>
+                <label for="cue-mode">拍摄前提醒</label>
+                <select id="cue-mode"><option value="off">无提示，自动抓拍</option><option value="speech">Beni 语音提示</option></select>
+                <p class="small">Beni 原声短句尚待设备接口验证。</p>
+                <label class="check" id="native-clip-option"><input type="checkbox" id="native-clip" checked> 精彩时刻同时在 Beni 录制原片</label>
+                <button id="autophoto" class="auto-primary" disabled>开启自动摄影</button>
+                <button id="follow-emergency" class="auto-primary emergency-stop" type="button" hidden>急停</button>
+                <p id="autophoto-state" class="muted" role="status">正在检查设备</p>
+                <p id="follow-stop-state" class="small" role="status" hidden></p>
+                <p id="framing-note" class="small" hidden></p>
+                <p id="cue-note" class="small" role="status" hidden></p>
+                <p id="shot-note" class="small" role="status" hidden></p>
+                <p id="native-note" class="small" role="status" hidden></p>
+                <button id="demo" class="secondary">离线演示自动摄影</button>
+              </article>
+              <article class="card analysis">
+                <h2>最近一次场景观察</h2>
+                  <button id="observe-scene" type="button">分析当前画面</button>
+                  <p id="observe-result" class="description" role="status"></p>
+                <p id="scene-context" hidden></p>
+                <p id="analysis" class="muted">等待画面。</p>
+                <p id="analysis-timing" class="small" hidden></p>
+                <p id="risk-alert" role="alert" hidden></p>
+                <p id="scene-error" class="small" hidden></p>
+              </article>
+            </aside>
+          </div>
+          <section class="card" id="scene-review" hidden>
+            <h2>空场构图与标注</h2>
+            <div class="two-columns">
+              <img id="scene-photo" alt="本机分析的家庭场景">
+              <form id="scene-label-form">
+                <p id="scene-result"></p>
+                <label for="scene-objects">更正物体名称，用逗号分隔</label>
+                <input id="scene-objects" maxlength="180">
+                <label for="scene-rating">这类场景是否值得拍</label>
+                <select id="scene-rating"><option value="keep">保留</option><option value="skip">跳过</option></select>
+                <label for="scene-note">构图备注</label>
+                <textarea id="scene-note" rows="2" maxlength="240"></textarea>
+                <button>保存本机标注</button>
+                <p id="scene-label-status" class="small" role="status"></p>
+              </form>
+            </div>
+          </section>
+          <section id="demo-panel" class="demo-panel" hidden><h2>离线自动摄影演示</h2><p class="muted">使用合成目标仿真，没有连接或控制 Beni。</p><ol id="demo-events"></ol><button id="close-demo" class="text-button">收起演示</button></section>
+        </section>
+        <section id="companion" class="tab-panel" hidden>
+          <article class="card persona-control">
+            <div class="persona-card-head">
+              <img src="/beni-mascot.webp" width="60" height="60" alt="">
+              <div><h3 id="persona-display-name">小贝</h3><p id="persona-display-role" class="muted">家庭伙伴</p></div>
+            </div>
+            <form id="persona-form" class="studio-stack">
+              <div class="studio-fields">
+                <label>角色预设 <select name="role"><option value="companion">家庭伙伴</option><option value="story">故事搭档</option><option value="photographer">拍摄助手</option></select></label>
+                <label>唤醒名字 <input name="name" maxlength="12" required placeholder="小贝"></label>
+                <label>音色 <select name="tone"><option value="child">原版童声</option><option value="bright">明亮活泼</option><option value="soft">轻柔陪伴</option></select></label>
+                <label>语速（倍） <input name="rate" type="number" min="0.85" max="1.15" step="0.05" required></label>
+              </div>
+              <label>人设补充 <textarea name="character" rows="3" maxlength="400" placeholder="例如 更像家里的小宠物，讲故事简单、有趣"></textarea></label>
+              <p id="persona-wake-hint" class="small">说两遍唤醒名字。改名后使用本地语音转写识别，原版保留专用唤醒检测。</p>
+              <div class="row"><button class="button primary" type="submit">保存人设</button><span id="persona-result" role="status"></span></div>
+            </form>
+          </article>
+          <article class="card eye-preview-card">
+            <h2>眼灯表情预览</h2>
+            <div id="eye-preview-lenses" class="eye-preview-lenses" role="img" aria-label="两只眼睛，每只七颗独立灯点">
+              <div class="eye-preview-lens"></div><div class="eye-preview-lens"></div>
+            </div>
+            <div class="eye-preview-actions" role="group" aria-label="选择要预览的表情">
+              <button type="button" data-eye-preview="listening" aria-pressed="true" disabled>聆听</button>
+              <button type="button" data-eye-preview="thinking" aria-pressed="false" disabled>思考</button>
+              <button type="button" data-eye-preview="speaking" aria-pressed="false" disabled>说话</button>
+            </div>
+            <p id="eye-preview-description" class="small" role="status">正在加载眼灯预览…</p>
+          </article>
+          <div class="child-picker"><label for="child">现在和谁聊天？</label><select id="child"><option value="child10">大孩子 · 十岁</option><option value="child5">小孩子 · 五岁</option></select><button id="rename" class="text-button">修改称呼</button><input id="new-name" maxlength="20" placeholder="家里常用的称呼" hidden><button id="save-name" hidden>保存称呼</button></div>
+          <article class="card todo-card">
+            <h2>面对面和 Beni 聊</h2>
+            <p class="muted" id="dialogue-wake-hint">待唤醒时说「小贝，小贝」，直接从机身听回答。</p>
+            <label class="check"><input type="checkbox" id="dialogue-profile"> 直接对话时使用上方选中的家庭档案</label>
+            <p class="small" id="dialogue-routing"></p>
+            <div class="row">
+              <button type="button" id="dialogue-wake" class="auto-primary">开启「小贝，小贝」唤醒</button>
+              <button type="button" id="dialogue-start">直接对话</button>
+              <button type="button" id="dialogue-stop" disabled>结束对话</button>
+            </div>
+            <details class="task-settings">
+              <summary>语音等待时间和本地模型</summary>
+              <div class="row">
+                <label>唤醒后等第一句（秒） <input type="number" id="dialogue-first-wait" min="4" max="45" value="30"></label>
+                <label>播报后等下一句（秒） <input type="number" id="dialogue-idle-wait" min="8" max="45" value="30"></label>
+              </div>
+              <p class="small">实时语音模型 <strong id="dialogue-voice-model">正在读取…</strong> <a href="#ai-models">在 AI 设置中切换</a></p>
+            </details>
+            <p class="small">小贝说话时可以直接插话。听到你开口，它会停下并接着听你说。</p>
+            <p id="dialogue-status" class="description" role="status">正在查询机身语音状态…</p>
+            <p id="dialogue-transcript" class="small" hidden></p>
+            <p id="dialogue-reply" class="small" hidden></p>
+            <p id="dialogue-timings" class="small" hidden></p>
+            <details id="identity-settings" class="task-settings">
+              <summary>管理人脸和声纹</summary>
+              <p class="small">为当前选中的家庭成员登记。Mac 只保留提取后的特征。对话优先核对声纹，也可以用人脸交叉确认。</p>
+              <form id="identity-add-adult" class="row">
+                <label for="identity-adult-name">添加成人档案</label>
+                <input id="identity-adult-name" maxlength="20" placeholder="家里的称呼" required>
+                <button type="submit">添加</button>
+              </form>
+              <form id="identity-sample-form">
+                <div class="row">
+                  <label for="identity-face">单人正脸 JPEG</label><input id="identity-face" type="file" accept="image/jpeg">
+                  <button type="button" class="secondary" data-enrollment="face">登记人脸</button>
+                  <button type="button" class="text-button" data-identity-delete="face" disabled>删除人脸登记</button>
+                </div>
+                <div class="row">
+                  <label for="identity-voice">单声道 16 位 WAV，2–8 秒</label>
+                  <input id="identity-voice" type="file" accept=".wav,audio/wav">
+                  <button type="button" class="secondary" data-enrollment="voice">登记声纹</button>
+                  <button type="button" class="text-button" data-identity-delete="voice" disabled>删除声纹登记</button>
+                </div>
+              </form>
+              <p id="identity-status" class="small" role="status"></p>
+            </details>
+          </article>
+          <article class="card"><h2>和小贝聊一会儿</h2>
+            <p class="muted" id="chat-mode">正在读取对话设置。</p>
+            <div id="conversation" class="conversation" role="log" aria-live="polite"><p class="chat-empty">聊聊今天的作品，或者告诉我你喜欢什么。</p></div>
+            <form id="chat-form"><label class="sr-only" for="chat-text">给 Beni 的话</label><textarea id="chat-text" maxlength="1000" rows="3" placeholder="例如：把周末给植物浇水加到待办里。" required></textarea><div class="row"><button id="send-chat">发送</button><button type="button" id="speak-reply" class="secondary" disabled>让 Beni 说出来</button></div></form>
+            <details id="companion-skills" class="task-settings"><summary>天气、新闻和家庭技能</summary>
+              <div class="row" aria-label="试说一句">
+                <button type="button" class="secondary" data-skill-example="明天北京天气怎么样">查天气</button>
+                <button type="button" class="secondary" data-skill-example="今天有什么科技新闻">听科技新闻</button>
+                <button type="button" class="secondary" data-skill-example="记住我喜欢搭积木">记住爱好</button>
+                <button type="button" class="secondary" data-skill-example="我有什么待办">查待办</button>
+              </div>
+              <form id="companion-city-form" class="row">
+                <label for="companion-city">默认天气城市</label>
+                <input id="companion-city" maxlength="35" placeholder="例如：上海">
+                <button type="submit">保存</button>
+              </form>
+              <p id="companion-city-status" class="small" role="status"></p>
+            </details>
+            <details class="task-settings"><summary>用 Beni 的机身麦克风听一句</summary>
+              <p class="small">需要 Beni 机身语音授权。先断开 SDK，录音最多 5 秒，转写留在 Mac。</p>
+              <form id="room-mic-form" class="row"><label for="room-mic-host">Beni 地址</label>
+                <input id="room-mic-host" inputmode="decimal" maxlength="15" placeholder="局域网 IPv4" required>
+                <button id="room-mic-start" type="submit">让 Beni 听一句</button>
+              </form>
+            </details>
+              <div id="todo-draft" hidden><p id="todo-draft-text"></p><div class="row"><button type="button" id="save-draft">保存待办</button><button type="button" class="secondary" id="cancel-draft">取消</button></div></div>
+              <div class="row" role="group" aria-label="Beni 灯光反馈">
+                <button type="button" data-expression="welcome">问候灯光</button>
+                <button type="button" data-expression="celebrate">庆祝灯光</button>
+                <button type="button" data-expression="curious">好奇灯光</button>
+                <button type="button" data-expression="calm">陪伴灯光</button>
+                <button type="button" data-expression="off">熄灯</button>
+              </div>
+              <p id="expression-result" role="status" class="small"></p>
+          </article>
+        </section>
+        <section id="skills" class="tab-panel" hidden>
+          <div class="section-head studio-heading"><h3>技能库</h3><button id="new-skill" type="button" class="button secondary">新建技能</button></div>
+          <form id="skill-form" class="card studio-stack" hidden>
+            <div class="studio-fields">
+              <label>技能名称 <input name="name" maxlength="30" required></label>
+              <label>完整触发短语 <input name="trigger" maxlength="60" required placeholder="例如 晚安仪式"></label>
+              <label>类型 <select name="kind"><option value="reply">固定回复</option><option value="prompt">本地模型提示</option></select></label>
+            </div>
+            <label>回复或提示内容 <textarea name="text" maxlength="240" rows="3" required></textarea></label>
+            <div class="row"><button class="button primary" type="submit">保存技能</button><button class="text-button" id="cancel-skill" type="button">取消</button></div>
+          </form>
+          <p id="skills-result" role="status"></p>
+          <div id="skill-cards" class="studio-cards"></div>
+        </section>
+        <section id="memory" class="tab-panel" aria-label="记忆" hidden>
+          <div class="memory-head">
+            <div><h2>小贝记住了什么</h2><p class="muted">管理全家共享的约定、往事，以及各成员自己的记忆。</p></div>
+            <div class="memory-scopes" role="group" aria-label="记忆范围">
+              <button type="button" class="button secondary" id="memory-family" aria-pressed="true">家庭记忆</button>
+              <button type="button" class="button secondary" id="memory-personal" aria-pressed="false">个人记忆</button>
+            </div>
+          </div>
+          <div class="child-picker" id="memory-member" hidden><label for="memory-child">家庭成员</label><select id="memory-child"></select></div>
+          <article id="member-profile-card" class="card" hidden>
+            <h3>成员画像</h3>
+            <form id="member-profile-form" class="studio-stack">
+              <div class="studio-fields">
+                <label>希望怎么称呼 <input name="nickname" maxlength="20"></label>
+                <label>交流偏好 <input name="style" maxlength="150" placeholder="例如 解释事情时先举一个例子"></label>
+              </div>
+              <label>整体画像 <textarea name="note" maxlength="240" rows="2" placeholder="简单描述这个人的性格、兴趣和近况"></textarea></label>
+              <label>给 Beni 的嘱托 <textarea name="guidance" maxlength="150" rows="2" placeholder="例如 玩得正开心时少打断，想分享作品时多鼓励"></textarea></label>
+              <div class="row"><button type="submit" class="button secondary" disabled>保存画像和嘱托</button><span id="member-profile-result" role="status"></span></div>
+            </form>
+          </article>
+          <article class="card memory-editor">
+            <h3 id="memory-scope-title">家庭记忆</h3>
+            <p id="memory-scope-help" class="muted">小贝和已识别的家庭成员聊天时，可以参考这些共享记忆。</p>
+            <form id="memory-form">
+              <div class="row memory-compose">
+                <label for="memory-kind" class="sr-only">记忆类型</label><select id="memory-kind"></select>
+                <label class="sr-only" for="memory-text">记忆内容</label><textarea id="memory-text" rows="2" maxlength="400" required></textarea>
+                <button type="submit">添加记忆</button>
+              </div>
+            </form>
+            <div id="memories" class="memory-list"></div>
+          </article>
+          <div id="member-todos" hidden>
+          <article class="card todo-card"><h2>一起记着的待办</h2><p class="muted">记录与完成事项；当前不会自动播报提醒。</p><form id="todo-form" class="row"><label class="sr-only" for="todo-text">待办内容</label><input id="todo-text" maxlength="200" placeholder="例如：周末一起给飞船拍照片" required><label class="sr-only" for="todo-due">计划时间，可留空</label><input id="todo-due" type="datetime-local"><button>记下来</button></form><div id="todos"></div></article>
+          </div>
+        </section>
+        <section id="household" class="tab-panel" hidden>
+          <article class="card hunt-card" aria-labelledby="hunt-title">
+            <div class="hunt-intro">
+              <header class="hunt-heading">
+                <h2 id="hunt-title">小贝寻物</h2>
+                <span id="hunt-phase" class="pill">读取中</span>
+              </header>
+              <p id="hunt-message" class="hunt-message" role="status">正在读取本轮进度…</p>
+            </div>
+            <aside id="hunt-preview" aria-label="小贝寻物现场画面"></aside>
+            <div class="hunt-workflow">
+              <ol id="hunt-progress" class="hunt-progress" aria-label="巡看路线" hidden></ol>
+              <p>优先使用机身双目地图。使用主摄导航时，请让下一站地标保持可见，并在移动前将镜头对正底盘。</p>
+              <form id="hunt-setup">
+                <label>本轮寻物照片与带路确认<select id="hunt-recipient"><option value="">仅在 Mac 和机身使用</option></select></label>
+                <label><input type="checkbox" id="hunt-manual-survey">工作人员带到观察点，巡看时仅原地取景</label>
+                <label for="hunt-route">按巡看顺序填写 1 至 6 个不同地标编号</label>
+                <div class="row">
+                  <input id="hunt-route" required maxlength="100" placeholder="例如 37，38，42" aria-describedby="hunt-route-help">
+                  <button id="hunt-start" type="submit" class="button primary" disabled>开始巡看</button>
+                </div>
+                <p id="hunt-route-help" class="muted">趁小贝看不见时放好物品，等它巡看结束再提问。布置路线时，相邻地标在去程和回程都要能从已标定的位置看见。</p>
+                <details><summary>查看地标编号</summary><ul id="hunt-landmarks" class="hunt-landmarks"></ul></details>
+              </form>
+              <form id="hunt-question" hidden>
+                <label for="hunt-name">想找什么？可以直接问小贝，也可以输入物品名称。</label>
+                <div class="row">
+                  <input id="hunt-name" required maxlength="40" placeholder="例如 黄色玩具车">
+                  <button id="hunt-ask" type="submit" class="button primary">问小贝</button>
+                </div>
+              </form>
+              <div id="hunt-answer" class="row" hidden>
+                <button id="hunt-confirm" type="button" class="button primary">好，带我去看看</button>
+                <button id="hunt-decline" type="button" class="button secondary">这次不用了</button>
+              </div>
+              <figure id="hunt-evidence" class="hunt-evidence" hidden>
+                <img id="hunt-photo" alt="">
+                <figcaption id="hunt-caption"></figcaption>
+              </figure>
+              <p id="hunt-error" class="description" role="alert" hidden></p>
+              <div class="row hunt-session-actions">
+                <button id="hunt-stop" type="button" class="button stop-button" hidden>停止寻物</button>
+                <button id="hunt-resume" type="button" class="button primary" hidden>继续本轮路线</button>
+                <button id="hunt-reset" type="button" class="button secondary" hidden>清空本轮</button>
+              </div>
+            </div>
+          </article>
+          <article class="card">
+            <h3>导航设置</h3>
+            <div class="row">
+              <button id="navigation-check" type="button" class="button secondary">检查导航定位</button>
+              <button id="navigation-front" type="button" class="button secondary">镜头已对正底盘，校验朝向</button>
+              <span id="navigation-check-result" role="status"></span>
+            </div>
+            <form id="navigation-model-form" class="row">
+              <label for="navigation-model">路线视觉复核</label>
+              <select id="navigation-model" name="model"><option value="dedicated">Qwen-Drive 本机专用模型</option><option value="local">当前 Ollama 视觉模型</option></select>
+              <button type="submit" class="button secondary">保存</button><span id="navigation-model-result" role="status"></span>
+            </form>
+          </article>
+          <div class="child-picker"><label for="household-child">当前档案</label><select id="household-child"></select></div>
+          <article class="card landmark-card">
+            <h2>地标与距离</h2>
+            <div class="row"><button id="scan-landmarks" type="button">扫描当前画面</button>
+              <span id="landmark-calibration" class="muted"></span></div>
+            <p id="landmark-result" class="description" role="status">打开 Beni 预览后，可扫描画面中的地标。</p>
+            <ul id="landmark-list" hidden></ul>
+            <details class="task-settings">
+              <summary>标定测距</summary>
+              <p class="muted">用卷尺测镜头到贴纸中心的距离。让贴纸平整、正对镜头并出现在画面中央。</p>
+              <form id="calibrate-landmarks">
+                <div class="row"><label for="calibration-tag">地标</label><select id="calibration-tag" required></select>
+                  <label for="calibration-meters">实测距离（米）</label>
+                  <input id="calibration-meters" type="number" min="0.30" max="1.50" step="0.01" required placeholder="例如 0.70"></div>
+                <button>保存标定</button>
+              </form>
+            </details>
+          </article>
+          <div class="two-columns">
+            <article class="card">
+              <h2>找东西</h2>
+              <form id="locate-item">
+                <div class="row"><label for="locate-name">物品名称</label><input id="locate-name" required maxlength="40" placeholder="例如黑色遥控器" list="item-names"><datalist id="item-names"></datalist>
+                <label for="locate-point">当前观察点</label><select id="locate-point"></select></div>
+                <button>查找物品</button>
+              </form>
+              <p id="locate-result" role="status" class="description"></p>
+              <p id="sighting-caption" class="muted" hidden></p>
+              <img id="item-evidence" class="task-evidence" alt="最后一次见到物品的记录" hidden>
+              <button id="locate-route" type="button" class="secondary" hidden>查看附近的观察点</button>
+              <details class="task-settings">
+                <summary>登记物品和最后位置</summary>
+                <form id="register-item">
+                  <div class="row"><label for="item-name">名称</label><input id="item-name" required maxlength="40">
+                  <label for="item-description">外观</label><input id="item-description" maxlength="140" placeholder="颜色、贴纸或其他特征"></div>
+                  <label for="item-photo">参考照片（可选）</label><input id="item-photo" type="file" accept="image/*">
+                  <label class="check"><input id="item-shared" type="checkbox">家庭共用</label>
+                  <button>登记物品</button>
+                </form>
+                <form id="record-item">
+                  <div class="row"><label for="record-name">写入最后位置</label><select id="record-name"></select>
+                  <label for="record-point">观察点</label><select id="record-point"></select>
+                  <input id="record-location" maxlength="100" aria-label="物品位置" placeholder="例如茶几上、杯子旁"></div>
+                  <label for="record-photo">位置照片（可选）</label><input id="record-photo" type="file" accept="image/*">
+                  <button>保存位置</button>
+                </form>
+              </details>
+            </article>
+            <article class="card">
+              <h2>去附近看看</h2>
+              <p class="muted">选定观察点后可核对下一地标、演练路线或观察当前画面。</p>
+              <div class="row"><label for="task-point">观察点</label><select id="task-point"></select></div>
+              <div class="row">
+                <label for="route-next-tag">下一地标</label><select id="route-next-tag"></select>
+                <button id="review-waypoint" type="button" class="secondary" disabled>核对当前路段</button>
+              </div>
+              <div class="row"><button id="observe-room" type="button">观察当前画面</button>
+                <label for="route-scenario">路线演练</label><select id="route-scenario">
+                  <option value="clear">通道畅通</option><option value="blocked">遇到障碍</option><option value="wrong">发现错地标</option><option value="lost">画面断流</option>
+                </select><button type="button" id="replay-route" class="secondary">演练</button>
+              </div>
+              <div class="row"><label for="route-message">到达后说</label><input id="route-message" maxlength="60" placeholder="例如：哥哥，吃饭啦">
+                <button type="button" id="confirm-announcement" class="secondary">核对位置后让 Beni 播报</button></div>
+              <p id="room-result" role="status" class="description"></p>
+              <ol id="route-events" hidden></ol>
+              <details class="task-settings">
+                <summary>登记房门或观察点</summary>
+                <form id="register-point">
+                  <div class="row"><label for="point-name">地点</label><input id="point-name" required maxlength="40" placeholder="例如哥哥房门口">
+                    <label for="point-tags">路线地标</label><input id="point-tags" inputmode="text" placeholder="例如 11,22"></div>
+                  <button>保存观察点</button>
+                </form>
+              </details>
+            </article>
+          </div>
+        </section>
+        <section id="remote" class="tab-panel" hidden>
+          <article class="card gamepad-card">
+            <h3>游戏手柄</h3>
+            <p class="muted">用蓝牙或 USB 将手柄连接到 Mac，再按下任意按键让浏览器识别。</p>
+            <div class="row"><label for="gamepad-select">选择手柄</label><select id="gamepad-select"></select>
+              <button type="button" id="gamepad-save" class="button secondary" disabled>添加手柄</button>
+              <button type="button" id="gamepad-remove" class="text-button" disabled>移除</button></div>
+            <p id="gamepad-state" role="status" class="small"></p>
+            <p class="small">在控制台启用遥控后，按住左肩键 LB／L1 才能用双摇杆。左摇杆控制底盘，右摇杆控制云台。松手即归中。</p>
+          </article>
+          <div class="two-columns"><article class="card"><h2>小方机遥控</h2><p class="description">独立的 Beni 遥控 App，可查看预览、低速驾驶、控制云台、起身收纳，以及按住喊话。</p><p class="muted">支持家庭 Wi-Fi 的加密连接，也可使用 USB。原有桌面与其他应用保持原样。</p></article>
+          <article class="card"><h2>配对你的小方机</h2><p class="description">打开小方机上的「Beni 遥控」，输入这里生成的六位配对码。配对码三分钟内有效，使用一次后失效。</p><button id="pair">生成配对码</button><output id="pair-code" class="pair-code" aria-live="polite">— — — — — —</output><p id="pair-hint" class="small">配对后小方机只能使用遥控、预览与喊话，不能读取孩子的记忆。</p><button id="refresh-clients" class="text-button">刷新已配对设备</button><div id="paired-clients"></div></article></div>
+        </section>
+      </section>
+      </div>
+      <aside id="ai-preview" aria-label="共用预览"></aside>
+    </section>
+    <section id="games-view" class="games-layout" aria-labelledby="games-title" hidden>
+      <div class="card page-panel">
+        <div class="section-head"><h2 id="games-title" class="page-title">游戏娱乐</h2></div>
+        <nav class="game-tabs" aria-label="选择游戏">
+          <button class="button secondary" id="select-statues" type="button" aria-pressed="true">一二三木头人</button>
+          <button class="button secondary" id="select-wheel" type="button" aria-pressed="false">家庭挑战转盘</button>
+          <button class="button secondary" id="select-showcase" type="button" aria-pressed="false">作品秀</button>
+        </nav>
+        <section id="game-statues" aria-labelledby="statues-title">
+          <h3 id="statues-title" class="sr-only">一二三木头人</h3>
+          <div id="game-signal" class="game-signal" data-phase="ready">
+            <p id="game-round">五轮</p>
+            <strong id="game-phase" role="status">准备</strong>
+            <p id="game-instruction">绿灯可以走，红灯停住。</p>
+          </div>
+          <div class="game-options">
+            <label><input type="checkbox" id="game-motion"> 用镜头提示画面变化</label>
+            <label><input type="checkbox" id="game-voice"> Beni 语音提示</label>
+          </div>
+          <p id="game-motion-status" class="game-feedback" role="status"></p>
+          <p id="game-voice-status" class="game-feedback" role="status"></p>
+          <div class="game-actions">
+            <button class="button primary" type="button" id="game-start">开始</button>
+            <button class="button secondary" type="button" id="game-judge" disabled>家长判定有人动</button>
+            <button class="button secondary" type="button" id="game-stop" disabled>结束</button>
+            <span id="game-score">判罚 0 次</span>
+          </div>
+        </section>
+        <section id="game-wheel" aria-labelledby="wheel-title" hidden>
+          <h3 id="wheel-title" class="sr-only">家庭挑战转盘</h3>
+          <div class="game-wheel-layout">
+            <div class="game-wheel-shell" aria-hidden="true">
+              <div id="game-spinner" class="game-spinner">
+                <span>分享</span><span>观察</span><span>想象</span>
+                <span>动作</span><span>声音</span><span>合作</span>
+              </div>
+            </div>
+            <div class="game-challenge">
+              <p id="wheel-category">挑战类型</p>
+              <p id="wheel-result" role="status">转一下，选出一个家庭挑战。</p>
+              <button class="button primary" type="button" id="spin-wheel">转动转盘</button>
+            </div>
+          </div>
+        </section>
+        <section id="game-showcase" aria-label="作品秀" hidden>
+          <div id="showcase-signal" class="game-signal" data-phase="ready">
+            <p id="showcase-time">20 秒</p><strong id="showcase-title" role="status">准备展示</strong>
+            <p id="showcase-prompt">拿起一件作品，用一句话告诉大家它是什么。</p>
+          </div>
+          <div class="game-options">
+            <label><input type="checkbox" id="showcase-voice"> Beni 语音提示</label>
+          </div>
+          <p id="showcase-voice-status" class="game-feedback" role="status"></p>
+          <div class="game-actions">
+            <button class="button primary" type="button" id="showcase-start">开始挑战</button>
+            <button class="button secondary" type="button" id="showcase-stop" disabled>结束</button>
+            <button class="button secondary" type="button" id="showcase-save" disabled>保存一张照片</button>
+          </div><p id="showcase-result" class="game-feedback" role="status"></p>
+        </section>
+      </div>
+      <aside id="games-preview" aria-label="游戏镜头"></aside>
+    </section>
+    <section class="card sdk-panel" id="sdk-tools" aria-labelledby="sdk-heading" hidden>
+      <div class="section-head"><h2 id="sdk-heading" class="page-title">设置</h2><span id="sdk-connection">连接后可操作</span></div>
+      <nav class="tool-tabs" aria-label="工具分类"><a id="tab-camera" href="#tool-camera">相机</a><a id="tab-tracking" href="#tool-tracking">跟拍任务</a><a id="tab-accessories" href="#tool-accessories">声光与配件</a><a id="tab-device" href="#tool-device">设备设置</a><a id="tab-diagnostics" href="#tool-diagnostics">诊断</a><a id="tab-notifications" href="#tool-notifications">通知</a><a id="tab-data" href="#tool-data">数据管理</a><a id="tab-about" href="#tool-about">关于</a></nav>
+      <div id="sdk-feedback-wrap">
+        <p id="sdk-feedback" class="sdk-feedback" role="status" aria-live="polite"></p>
+        <p id="sdk-result" class="sdk-detail"></p>
+      </div>
+      <section class="tool-tab" id="tool-camera" aria-label="相机">
+        <div class="tool-grid">
+          <section class="tool-card"><h3>相机与机内录像</h3>
+          <p class="sdk-state" id="sdk-camera-state">等待设备上报相机状态</p>
+          <p class="sdk-state" id="sdk-camera-format"></p>
+          <form data-sdk-form class="sdk-row">
+            <button class="button secondary" data-sdk="raw_photo" disabled>单帧 RAW</button>
+            <button class="button secondary" data-sdk="highlight" disabled>标记高光</button>
+          </form>
+          <form data-sdk-form class="sdk-row">
+            <label>变焦<select name="zoom" data-number id="sdk-zoom"></select></label>
+            <button class="button secondary" data-sdk="zoom" disabled>设置变焦</button>
+          </form>
+          <form data-sdk-form class="sdk-row">
+            <label>电子防抖<select name="enabled" data-number><option value="1">开启</option><option value="0">关闭</option></select></label>
+            <label>等级<select name="level" data-number><option value="0">基础</option><option value="1">标准</option><option value="2">增强</option></select></label>
+            <button class="button secondary" data-sdk="eis" disabled>设置防抖</button>
+          </form>
+          <form data-sdk-form class="sdk-row">
+            <label>下次录像收音<select name="enabled" data-number><option value="1">启用</option><option value="0">静音</option></select></label>
+            <button class="button secondary" data-sdk="record_audio" disabled>设置收音</button>
+          </form>
+          <details>
+            <summary>快门、ISO、白平衡与曝光补偿</summary>
+            <p class="sdk-state" id="sdk-exposure-state">等待设备上报拍摄参数</p>
+            <form data-sdk-form class="sdk-row">
+              <label>专业模式<select name="pro" data-number><option value="">保持</option><option value="0">关闭</option><option value="1">开启</option></select></label>
+              <label>快门模式<select name="shutter_mode" data-number><option value="">保持</option><option value="1">自动</option><option value="2">手动</option></select></label>
+              <label>快门时长（ns）<input name="shutter_ns" type="number" min="1" step="1"></label>
+              <label>ISO 模式<select name="iso_mode" data-number><option value="">保持</option><option value="1">自动</option><option value="2">手动</option></select></label>
+              <label>ISO 数值<input name="iso" type="number" min="1" step="1"></label>
+              <label>白平衡模式<select name="wb_mode" data-number><option value="">保持</option><option value="1">自动</option><option value="2">手动</option></select></label>
+              <label>色温（K）<input name="wb_kelvin" type="number" min="1" step="1"></label>
+              <label>EV（每格 ⅓ EV）<input name="ev_thirds" type="number" min="-9" max="9" step="1"></label>
+              <button class="button secondary" data-sdk="exposure" disabled>应用选中的参数</button>
+            </form>
+          </details>
+          <p class="sdk-hint">机内原片保存在 Beni。可在这里查看媒体变化，导出使用原厂工具。</p>
+        </section>
+          <section class="tool-card">
+            <h3>双目静态采集</h3>
+            <label class="sdk-check"><input type="checkbox" id="stereo-mode">下次连接使用双目静态采集</label>
+            <label class="sdk-check"><input type="checkbox" id="navigation-stereo">下次连接用于机身双目导航</label>
+            <p class="sdk-hint">机身双目固定朝向，云台上的主摄可独立转动。开启预览后，此处将双目上下拼接流并排显示，左侧为左目。</p>
+            <p id="stereo-state" role="status">等待连接</p>
+            <video id="stereo-video" muted playsinline hidden></video>
+            <canvas id="stereo-pair" width="1280" height="480" class="stereo-pair" aria-label="双目左右画面"></canvas>
+            <button class="button secondary" id="stereo-save" type="button" disabled>保存双目图像与时间数据</button>
+            <button class="button secondary" id="stereo-record" type="button" disabled>录制双目序列</button>
+            <span id="stereo-record-state" role="status"></span>
+          </section>
+          <section class="tool-card">
+            <h3>图传接收设置</h3>
+            <p class="sdk-hint">「关闭预览」停止当前 SDK 图传。机内录像请用画面下方的「停止录像」结束。</p>
+            <div class="experiment-row">
+              <label for="preview-experiment">接收限制 <span class="chip">实验</span></label>
+              <select id="preview-experiment" aria-describedby="experiment-status"><option value="original">原始模式（不附加限制）</option><option value="bitrate">只限 1 Mbps</option><option value="framerate">只限 15 fps</option><option value="both">同时限制 1 Mbps + 15 fps</option></select>
+              <button id="offline-check" class="button secondary" type="button">离线检查</button>
+            </div>
+            <p id="experiment-status" role="status" aria-live="polite">选项在下次连接时提出，Beni 支持与省电效果尚未验证。连接期间不可更改。</p>
+            <p id="experiment-observed">实际接收：尚未接收视频</p>
+          </section>
+        </div>
+      </section>
+      <section class="tool-tab" id="tool-tracking" aria-label="跟拍任务">
+        <div class="tool-grid">
+          <section class="tool-card tool-card-wide"><h3>聚焦、跟随与任务</h3>
+          <p class="sdk-state" id="sdk-tracking-state">等待设备上报跟踪状态</p>
+          <form data-sdk-form class="sdk-row">
+            <label>图传中的原厂目标<select id="sdk-target" name="target" data-number required></select></label>
+            <label class="sdk-check"><input type="checkbox" name="area_clear">已清空前后和两侧通行区</label>
+            <button class="button secondary" data-sdk="spotlight" disabled>聚焦</button>
+            <button class="button secondary" data-sdk="follow" disabled>尾随</button>
+            <button class="button secondary" data-sdk="follow_parallel" disabled>平行跟随</button>
+          </form>
+          <form data-sdk-form class="sdk-row">
+            <button class="button secondary" data-sdk="track_stop" disabled>取消跟踪</button>
+            <button class="button stop-button" data-sdk="halt" disabled>立即暂停</button>
+          </form>
+          <p class="sdk-hint">打开预览后选择目标。机身跟随沿用设备避障状态检查和 15 秒测试窗口。</p>
+          <details>
+            <summary>手动模式、宠物待机与回基站</summary>
+            <form data-sdk-form class="sdk-row">
+              <label>任务<select name="mode"><option value="manual">相机手动</option><option value="standby">宠物待机</option><option value="dock">回基站</option></select></label>
+              <label>手动驱动<select name="drive" data-number><option value="0">底盘转向（原控制）</option><option value="1">底盘随云台</option></select></label>
+              <label>手动方向<select name="orientation" data-number><option value="2">横屏</option><option value="1">竖屏</option><option value="0">默认</option></select></label>
+              <label>转弯减速<select name="turn_slow" data-number><option value="1">开启</option><option value="0">关闭</option></select></label>
+              <label class="sdk-check"><input name="area_clear" type="checkbox">回基站通道已清空</label>
+              <button class="button secondary" data-sdk="mission" disabled>切换任务</button>
+            </form>
+          </details>
+          <details>
+            <summary>参考身高与 UWB 跟随</summary>
+            <form data-sdk-form class="sdk-row">
+              <label>参数<select name="param_id" data-number><option value="1">参考身高（m）</option><option value="2">UWB 跟随（0 / 1）</option></select></label>
+              <label>设定值<input name="value" type="number" step="any"></label>
+              <button class="button secondary" data-sdk="tracking_get" disabled>查询</button>
+              <button class="button secondary" data-sdk="tracking_set" disabled>设置并读回</button>
+            </form>
+          </details>
+        </section>
+        </div>
+      </section>
+      <section class="tool-tab" id="tool-accessories" aria-label="声光与配件">
+        <div class="tool-grid">
+          <section class="tool-card"><h3>扬声器与麦克风</h3>
+          <p class="sdk-state" id="sdk-mic-state">等待设备上报麦克风状态</p>
+          <form data-sdk-form class="sdk-row">
+            <label>内置音效<select name="effect" data-number><option value="0">音效 0</option><option value="1">音效 1</option></select></label>
+            <button class="button secondary" data-sdk="speaker" disabled>播放音效</button>
+          </form>
+          <form data-sdk-form class="sdk-row">
+            <label class="sdk-grow">让 Beni 说<input name="text" type="text" maxlength="160" placeholder="例如：看这里，准备拍照"></label>
+            <button class="button secondary" data-sdk="speak" disabled>合成并播放</button>
+          </form>
+          <form data-sdk-form class="sdk-row">
+            <button class="button secondary" data-sdk="mic_saved" disabled>读取已保存</button>
+            <button class="button secondary" data-sdk="mic_scan" disabled>扫描蓝牙麦克风</button>
+            <button class="button secondary" data-sdk="mic_stop" disabled>停止扫描</button>
+          </form>
+          <form data-sdk-form class="sdk-row">
+            <label>音源<select name="kind" data-number><option value="1">内置</option><option value="2">兼容蓝牙麦克风</option><option value="0">关闭</option></select></label>
+            <label>扫描或已保存的设备<select id="sdk-mics" name="mac"></select></label>
+            <button class="button secondary" data-sdk="mic_select" disabled>切换音源</button>
+          </form>
+          <p class="sdk-hint">这里可测试扬声器并选择录像音源。实时对话在 <a href="#ai-companion">小贝对话</a>。</p>
+        </section>
+          <section class="tool-card"><h3>原厂遥控器</h3>
+          <p class="sdk-state" id="sdk-rc-state">等待设备上报在线遥控器</p>
+          <form data-sdk-form class="sdk-row">
+            <label>在线遥控器<select id="sdk-controllers" name="index" data-number required></select></label>
+            <label>震动等级<select name="level" data-number><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></label>
+            <button class="button secondary" data-sdk="rc_vibration_get" disabled>读取震动</button>
+            <button class="button secondary" data-sdk="rc_vibration_set" disabled>设置震动</button>
+            <button class="button secondary" data-sdk="rc_calibrate_start" disabled>开始校准</button>
+            <button class="button secondary" data-sdk="rc_calibrate_stop" disabled>停止校准</button>
+          </form>
+          <form data-sdk-form class="sdk-row">
+            <label>相机键模式（原厂编号）<input name="key_mode" type="number" min="0" max="255" required></label>
+            <button class="button secondary" data-sdk="rc_key" disabled>设置相机键</button>
+          </form>
+          <p class="sdk-hint">相机键需填写厂家提供的模式编号。校准时以现场遥控器提示和进度为准。</p>
+        </section>
+          <section class="tool-card tool-card-wide"><h3>14 颗 RGBW 灯</h3>
+          <form data-sdk-form id="sdk-light-form">
+            <div class="sdk-row">
+              <label>统一颜色<input id="sdk-light-color" type="color" value="#2cc3a0"></label>
+              <label>白光亮度<input id="sdk-light-white" type="number" min="0" max="255" value="0"></label>
+              <button type="button" class="button secondary" id="sdk-fill-lights">填入 14 颗</button>
+              <button class="button secondary" data-sdk="lights" disabled>发送灯光</button>
+              <button class="button secondary" data-sdk="lights_off" disabled>全部熄灯</button>
+            </div>
+            <div id="sdk-lights" class="sdk-lights"></div>
+          </form>
+          <p class="sdk-hint">每颗分别设置 RGB 颜色和白光强度。发出后以实际灯效为准。</p>
+        </section>
+        </div>
+      </section>
+      <section class="tool-tab" id="tool-device" aria-label="设备设置">
+        <div class="tool-grid">
+          <section class="card battery-card"><div class="section-head"><h2>电源</h2><span class="freshness" data-fresh="Pmu">等待数据</span></div><dl class="compact power-status"><div><dt>外部供电</dt><dd id="external-power">未知</dd></div><div><dt>正在充电</dt><dd id="charging">未知</dd></div><div><dt>底部充电触点通路</dt><dd id="contact-power">未知</dd></div><div><dt>Type-C 通路</dt><dd id="type-c-power">未知</dd></div></dl><p class="power-hint" id="power-hint"></p><div class="battery-caption"><span id="power-alert"></span></div></section>
+          <section class="card"><div class="section-head"><h2>存储</h2><span class="freshness" data-fresh="Storage">等待数据</span></div><div class="storage-label"><span>内置存储</span><strong id="storage">—</strong></div><progress id="storage-bar" max="100" value="0" aria-label="内置存储使用率"></progress><p class="footnote" id="sd">SD 卡状态尚未读取</p></section>
+          <section class="tool-card tool-card-wide"><h3>速度、转向与运动参数</h3>
+          <form data-sdk-form class="sdk-row">
+            <label>参数<select name="param_id" data-number>
+              <option value="1">最大速度（m/s）</option><option value="2">最大转向（°/s）</option>
+              <option value="3">动力响应（1–3）</option><option value="16">车身／底盘协同权重</option>
+              <option value="17">滤波参数</option><option value="18">最小转弯设置（0 / 1）</option>
+            </select></label>
+            <label>设定值<input name="value" type="number" step="any"></label>
+            <label class="sdk-check"><input name="unplugged" type="checkbox">已拔线、收纳并关闭图传</label>
+            <button class="button secondary" data-sdk="parameter_get" disabled>查询参数</button>
+            <button class="button secondary" data-sdk="parameter_set" disabled>保存到 Beni 并读回</button>
+          </form>
+          <p class="sdk-hint">设置会保留在 Beni，Mac 会记录原值与读回结果。机身高度以传感器读数显示，公开协议暂无三档对应表。</p>
+        </section>
+          <section class="tool-card tool-card-wide"><h3>Wi-Fi 与网络维护</h3>
+          <form data-sdk-form class="sdk-row">
+            <label class="sdk-check"><input name="force" type="checkbox">重新扫描</label>
+            <button class="button secondary" data-sdk="wifi_scan" disabled>查找 Wi-Fi</button>
+            <button class="button secondary" data-sdk="wifi_result" disabled>查配网结果</button>
+            <button class="button secondary" data-sdk="wifi_station_result" disabled>查客户端模式结果</button>
+          </form>
+          <ul id="sdk-networks" class="sdk-network-list"></ul>
+          <form data-sdk-form class="sdk-row" autocomplete="off">
+            <label>网络名称<input name="ssid" type="text" maxlength="32" required></label>
+            <label>密码<input name="psk" type="password" maxlength="64" autocomplete="off"></label>
+            <label>加密<select name="security" data-number><option value="0">开放</option><option value="1">WEP</option><option value="2">WPA</option><option value="3" selected>WPA2</option><option value="4">WPA3</option><option value="5">WPA2/WPA3</option></select></label>
+            <label>原厂 MQTT 域名<input name="endpoint" type="text" maxlength="127" required></label>
+            <button class="button secondary" data-sdk="wifi_prepare" disabled>准备配网</button>
+          </form>
+          <form data-sdk-form class="sdk-row">
+            <label class="sdk-check"><input name="confirm" type="checkbox">确认切换网络，当前连接可能断开</label>
+            <button class="button secondary" data-sdk="wifi_commit" disabled>确认执行配网</button>
+            <button class="button secondary" data-sdk="wifi_station" disabled>切为客户端模式</button>
+          </form>
+        </section>
+        </div>
+      </section>
+      <section class="tool-tab" id="tool-diagnostics" aria-label="诊断">
+        <div class="transport-status">
+        <section class="link-progress" aria-labelledby="link-heading">
+          <h2 id="link-heading" class="sr-only">连接链路</h2><span id="link-attempt" class="sr-only">尚未连接</span>
+          <dl class="link-grid">
+            <div id="stage-tls" title="从发起 TLS 握手到配对校验通过"><dt>TLS</dt><dd><span id="stage-tls-status" role="status">待开始</span><span id="stage-tls-time">—</span></dd></div>
+            <div id="stage-webrtc" title="从收到 TLS 配对成功通知到浏览器 WebRTC 连通"><dt>WebRTC</dt><dd><span id="stage-webrtc-status" role="status">待开始</span><span id="stage-webrtc-time">—</span></dd></div>
+            <div id="stage-zenoh" title="从数据通道交给 Zenoh 数据桥，到收到有效业务会话通知"><dt>Zenoh</dt><dd><span id="stage-zenoh-status" role="status">待开始</span><span id="stage-zenoh-time">—</span></dd></div>
+            <div id="stage-h265" title="从设备确认开启预览，到浏览器收到本次预览的第一帧"><dt>H.265 首帧</dt><dd><span id="stage-h265-status" role="status">未开启</span><span id="stage-h265-time">—</span></dd></div>
+          </dl>
+        </section>
+        <div class="video-stats"><div><span>解码帧率</span><strong id="fps">— <small>fps</small></strong></div><div><span>接收码率</span><strong id="bitrate">— <small>Mbps</small></strong></div><div><span>网络往返</span><strong id="rtt">— <small>ms</small></strong></div><div><span>已解码帧</span><strong id="frames">—</strong></div></div>
+      </div>
+        <div class="tool-grid">
+          <section class="card"><div class="section-head"><h2>设备故障</h2><span class="freshness" data-fresh="HmsSnapshot">等待数据</span></div><div id="faults" class="fault-list"><p class="muted">连接后查询当前有效故障。</p></div></section>
+          <section class="card"><div class="section-head"><h2>姿态与运动</h2><span class="freshness" data-fresh="Robot">等待数据</span></div><div class="motion-grid"><div><span>俯仰</span><strong id="pitch">—</strong><small>°</small></div><div><span>横滚</span><strong id="roll">—</strong><small>°</small></div><div><span>云台角</span><strong id="gimbal">—</strong><small>°</small></div></div><div class="metric-footer"><span>机身高度 <b id="height">—</b></span><span>累计里程 <b id="odometry">—</b></span></div></section>
+          <section class="tool-card tool-card-wide"><h3>诊断与设备信息</h3>
+          <p class="sdk-state" id="sdk-device-state">等待设备信息</p>
+          <form data-sdk-form class="sdk-row">
+            <button class="button secondary" data-sdk="ping" disabled>测业务延迟</button>
+            <button class="button secondary" data-sdk="preview_get" disabled>查询预览开关</button>
+            <button class="button secondary" data-sdk="version" disabled>读设备版本</button>
+            <button class="button secondary" data-sdk="serial" disabled>读序列号</button>
+            <button class="button secondary" data-sdk="clock" disabled>用 Mac 时间校时</button>
+            <button class="button secondary" data-sdk="hms" disabled>查 HMS 故障</button>
+          </form>
+        </section>
+          <details class="tool-disclosure diagnostics"><summary>连接详情 <span id="codec-info">正在检查浏览器视频能力</span></summary><div class="diagnostic-grid"><div><h3>连接日志</h3><ol id="logs"></ol></div><div><h3>最近设备消息</h3><pre id="raw">等待设备状态</pre></div></div></details>
+        </div>
+      </section>
+      <section class="tool-tab" id="tool-notifications" aria-label="通知" hidden>
+        <article class="tool-card">
+          <h3>个人微信 ClawBot</h3>
+          <p class="muted">用手机微信扫码绑定。在 ClawBot 单聊先发一条消息，然后可发送「启动家庭卫士」或「退出家庭卫士」。</p>
+          <p class="muted">异常优先通过微信发文字提醒。在单聊发送「查看异常 编号」，可获取该次的现场照片和已留存短片。素材仅在收到绑定账号的请求后上传。</p>
+          <p id="clawbot-status" role="status">正在读取微信连接状态…</p>
+          <div class="row">
+            <button type="button" class="button secondary" id="clawbot-bind" disabled>扫码绑定</button>
+            <button type="button" class="button secondary" id="clawbot-cancel" hidden>取消扫码</button>
+            <button type="button" class="button secondary" id="clawbot-unlink" hidden>解除绑定</button>
+          </div>
+          <img id="clawbot-qr" width="224" height="224" alt="个人微信 ClawBot 扫码绑定二维码" hidden>
+          <form id="clawbot-pin-form" class="row" hidden>
+            <label for="clawbot-pin">手机显示的验证码</label>
+            <input id="clawbot-pin" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{4,8}" maxlength="8" required>
+            <button type="submit" class="button secondary">验证</button>
+          </form>
+          <p id="clawbot-result" role="status"></p>
+        </article>
+        <article class="tool-card">
+          <h3>短信备用通知</h3>
+          <p class="muted">微信渠道未绑定、会话不可用或发送失败时，已启用的短信会接手。有现场素材时，短信会附上微信查看指令。</p>
+          <form id="guardian-notifications-form" class="studio-stack">
+            <fieldset class="guardian-channel" disabled>
+              <legend>短信通知</legend>
+              <label class="check"><input type="checkbox" name="sms_enabled">使用 Twilio 短信</label>
+              <div class="studio-fields">
+                <label>Account SID <input name="sms_account" maxlength="128" autocomplete="off"></label>
+                <label>Auth Token <input name="sms_token" type="password" maxlength="256" autocomplete="new-password"></label>
+                <label>Twilio 发信号码 <input name="sms_from" type="tel" maxlength="16" placeholder="例如 +8613800000000"></label>
+                <label>接收手机号码 <input name="sms_to" type="tel" maxlength="16" placeholder="例如 +8613800000000"></label>
+              </div>
+              <p class="small">两个号码都填写国际格式，带 + 和国家区号。只发送文字摘要，画面和短片保存在 Mac。</p>
+            </fieldset>
+            <p id="guardian-notify-state" class="muted" role="status">正在读取通知设置…</p>
+            <div class="row"><button type="submit" class="button secondary" disabled>保存通知设置</button><span id="guardian-notifications-result" role="status"></span></div>
+          </form>
+        </article>
+      </section>
+      <section class="tool-tab" id="tool-data" aria-label="数据管理" hidden>
+        <article class="tool-card">
+          <h3>家长会话锁</h3>
+          <p class="muted">共用这台 Mac 时，修改保留期限或删除记录需要先解锁。口令只按散列保存在本机，不会上传。</p>
+          <button id="data-refresh" type="button" class="button secondary">刷新数据状态</button>
+          <p id="data-lock-state" class="sdk-state" role="status">正在读取…</p>
+          <form id="data-lock-form" class="studio-stack">
+            <label id="data-current-pin-label" hidden>当前家长口令 <input id="data-pin" type="password" inputmode="numeric" pattern="[0-9]{4,12}" maxlength="12" autocomplete="off" disabled></label>
+            <label>新口令（6–12 位数字）<input id="data-new-pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" maxlength="12" autocomplete="new-password"></label>
+            <div class="row">
+              <button type="submit" id="data-unlock" class="button secondary" disabled>解锁</button>
+              <button type="button" class="button secondary" id="data-lock-set" disabled>设置口令</button>
+              <button type="button" class="button secondary" id="data-lock-clear">关闭家长锁</button>
+              <button type="button" class="button secondary" id="data-lock-now">立即锁定</button>
+            </div>
+            <p id="data-lock-result" role="status"></p>
+          </form>
+        </article>
+        <article class="tool-card">
+          <h3>保留期限</h3>
+          <p class="muted">0 表示永久保留。到期记录在执行清理时删除；人脸、声纹、画像和待办保留至手动删除。</p>
+          <form id="data-retention-form" class="studio-stack">
+            <div class="studio-fields">
+              <label>家庭相册（天）<input type="number" name="album" min="0" max="3650" step="1" required></label>
+              <label>家庭日志（天）<input type="number" name="logs" min="0" max="3650" step="1" required></label>
+              <label>个人记忆与对话（天）<input type="number" name="identity" min="0" max="3650" step="1" required></label>
+            </div>
+            <div class="row"><button type="submit" class="button secondary">保存保留期限</button><button type="button" class="button secondary" id="data-cleanup">按期限清理</button><span id="data-retention-result" role="status"></span></div>
+          </form>
+        </article>
+        <article class="tool-card">
+          <h3>本机占用与删除</h3>
+          <p id="data-delete-result" role="status"></p>
+          <div id="data-usage" role="status">正在读取…</div>
+          <div class="row">
+            <button type="button" class="button secondary" id="data-delete-album">删除全部相册</button>
+            <button type="button" class="button secondary" id="data-delete-logs">删除全部日志</button>
+            <button type="button" class="button secondary" id="data-delete-identity">删除身份资料</button>
+          </div>
+          <p class="small">相册含原始照片、短片和对应的 5 秒日志短片。日志含日常观察、卫士巡检、场景样本、寻物照片与手动登记的物品参考图。参考图仅在删除全部日志时清除，物品登记保留。删除不可撤销，操作会记入本机活动日志。</p>
+        </article>
+      </section>
+      <section class="tool-tab" id="tool-about" aria-label="关于">
+        <article class="tool-card">
+          <h3>SDK 凭据</h3>
+          <p id="sdk-credential-status" role="status">等待读取</p>
+          <label>导入或替换 SDK 凭据 <input type="file" id="sdk-credential-file" accept=".json,.md,application/json"></label>
+          <button type="button" id="sdk-credential-clear" class="button secondary" disabled>清除 SDK 凭据</button>
+          <p class="small">云端模型和密钥可在「AI 设置」修改。保存后只显示配置状态。</p>
+        </article>
+        <details class="tool-card"><summary>导入云端默认配置（可选）</summary>
+          <label>选择含 cloud_defaults 的配置文件 <input type="file" id="default-cloud-file" accept=".json,.md"></label>
+          <p id="default-cloud-result" role="status"></p>
+        </details>
+        <article class="tool-card">
+          <h3>小贝在家</h3>
+          <p class="muted">让 Beni 在家里看见、听见、取景和回应。Mac 负责识别、选片和管理家庭记忆。</p>
+          <p class="muted">相册保留值得留念的照片和短片，日志记录关键事件的 5 秒片段。家人可以直接叫小贝，也能用小方机看画面和遥控。</p>
+          <dl class="compact"><div><dt>项目版本</dt><dd id="project-version">—</dd></div></dl>
+          <p><a href="/project-readme" target="_blank" rel="noopener">项目说明与 Mac 安装</a></p>
+          <p><a href="/project-readme#data-guide" target="_blank" rel="noopener">隐私与网络安全</a></p>
+          <p><a href="https://github.com/Mondo-Robotics/Beni-SDK/issues" target="_blank" rel="noopener">官方 SDK 问题反馈与联系</a></p>
+          <p><a href="https://discord.gg/smcZyv5efa" target="_blank" rel="noopener">Mondo 官方 Discord 社区</a></p>
+        </article>
+      </section>
+      <p class="message-count">设备消息 <span id="messages">0 条</span></p>
+    </section>
+  </main>
+  <script src="/language.js" type="module"></script>
+  <script src="/credentials.js" type="module"></script>
+  <script src="/app.js" type="module"></script>
+  <script src="/family/app.js" type="module"></script>
+  <script src="/games.js" type="module"></script>
+</body>
+</html>
