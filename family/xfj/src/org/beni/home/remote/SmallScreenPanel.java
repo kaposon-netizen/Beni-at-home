@@ -36,7 +36,7 @@ final class SmallScreenPanel {
         statusSurfaces.addState(new int[0],shape(SURFACE,LINE));
         host.status.setBackground(statusSurfaces);
         host.status.setSingleLine(true);host.status.setEllipsize(TextUtils.TruncateAt.END);
-        host.status.setPadding(px(10),0,px(10),0);host.hint=label("",24);host.voiceHint=label("单向喊话，松开结束",24);
+        host.status.setPadding(px(10),0,px(10),0);host.hint=label("",22);host.hint.setSingleLine(true);host.hint.setEllipsize(TextUtils.TruncateAt.END);host.voiceHint=label("单向喊话，松开结束",24);
         host.image=new ImageView(host);host.image.setScaleType(ImageView.ScaleType.FIT_CENTER);
         host.arm=button(host.getString(R.string.drive_demo),v->host.toggleArm());host.arm.setTag("arm");
         buttonTone(host.arm,BRAND,BRAND,ON_BRAND);
@@ -175,8 +175,9 @@ final class SmallScreenPanel {
             LinearLayout modes=row();
             weighted(modes,button("单向喊话",v->selectVoice(false)),80);gap(modes,8,true);
             weighted(modes,button("语音问答",v->selectVoice(true)),80);
-            content.addView(modes);gap(content,6,false);fixed(content,host.voiceHint,-1,64);
-            fixed(content,host.talk,-1,170);fullWeight(content);refreshVoiceMode();
+            content.addView(modes);gap(content,6,false);fixed(content,host.voiceHint,-1,52);
+            fixed(content,host.hint,-1,36);
+            fixed(content,host.talk,-1,164);fullWeight(content);refreshVoiceMode();
         }else if(next.equals("settings")){
             ScrollView scroll=new ScrollView(host);LinearLayout form=column();scroll.addView(form);fixed(form,label(host.getString(R.string.remote_server),24),-1,48);fixed(form,host.url,-1,88);gap(form,12,false);fixed(form,host.code,-1,88);gap(form,12,false);
             Button pair=button(host.getString(R.string.remote_submit),v->host.pair());pair.setTag("pair");fixed(form,pair,-1,88);fixed(form,label(host.getString(R.string.remote_note),22),-1,64);fullWeight(scroll);
@@ -256,10 +257,12 @@ final class SmallScreenPanel {
         String connection=host.connected ? (host.armed?host.getString(R.string.drive_armed):host.getString(R.string.drive_connected)) :
                 host.serverReachable ? host.getString(R.string.drive_mac_online) :
                 host.paired() ? host.getString(R.string.drive_offline) : host.getString(R.string.drive_unpaired);
-        host.status.setText(host.testingKeys?host.getString(R.string.drive_key_trial):host.demo?host.getString(R.string.drive_demo_active):connection);
+        String transientHint=host.activeHint();
+        String baseStatus=host.testingKeys?host.getString(R.string.drive_key_trial):host.demo?host.getString(R.string.drive_demo_active):connection;
+        host.status.setText(transientHint.isEmpty()?baseStatus:transientHint);
         boolean online=host.serverReachable&&!host.demo&&!host.testingKeys;
         host.status.setSelected(online);
-        host.status.setTextColor(online?GREEN:MUTED);
+        host.status.setTextColor(!transientHint.isEmpty()?TEXT:(online?GREEN:MUTED));
         host.arm.setText(host.demo?host.getString(R.string.drive_exit_demo):!host.connected?host.getString(R.string.drive_demo):host.armed?host.getString(R.string.drive_disarm):host.getString(R.string.drive_arm));host.arm.setEnabled(!host.requestingArm&&!host.haltPending);
         host.previewButton.setText(host.demo?(host.demoPreview?host.getString(R.string.drive_drop):host.getString(R.string.drive_restore)):host.preview?host.getString(R.string.drive_close):host.getString(R.string.drive_preview));host.previewButton.setEnabled(host.connected||host.demo);
         host.photoButton.setText(host.photoPending?"正在切换…":(host.demo?host.demoPhotoActive:host.photoActive)?"结束拍摄":host.getString(R.string.remote_photo));

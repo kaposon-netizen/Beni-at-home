@@ -9,7 +9,16 @@
 
 #define TAG_SIZE_M 0.060
 
-static double range_to_tag(apriltag_detection_t *tag, const image_u8_t *image, double focal) {
+typedef struct {
+    double distance_m;
+    double horizontal_m;
+    double tx, ty, tz;
+    double yaw_deg;
+    int valid;
+} tag_metric_t;
+
+static tag_metric_t measure_tag(apriltag_detection_t *tag, const image_u8_t *image, double focal) {
+    tag_metric_t out = {NAN, NAN, NAN, NAN, NAN, NAN, 0};
     apriltag_detection_info_t info = {
         .det = tag, .tagsize = TAG_SIZE_M, .fx = focal, .fy = focal,
         .cx = image->width / 2.0, .cy = image->height / 2.0,
@@ -20,6 +29,8 @@ static double range_to_tag(apriltag_detection_t *tag, const image_u8_t *image, d
     const double x = MATD_EL(pose.t, 0, 0);
     const double y = MATD_EL(pose.t, 1, 0);
     const double z = MATD_EL(pose.t, 2, 0);
+    const double r02 = MATD_EL(pose.R, 0, 2);
+    const double r22 = MATD_EL(pose.R, 2, 2);
     const double q = TAG_SIZE_M / 2;
     const double points[4][2] = {{-q, q}, {q, q}, {q, -q}, {-q, -q}};
     double max_error = 0;
@@ -38,7 +49,16 @@ static double range_to_tag(apriltag_detection_t *tag, const image_u8_t *image, d
     }
     matd_destroy(pose.R);
     matd_destroy(pose.t);
-    return z > 0 && max_error <= 2 ? hypot(hypot(x, y), z) : NAN;
+    if (z > 0 && max_error <= 2) {
+        out.distance_m = hypot(hypot(x, y), z);
+        out.horizontal_m = hypot(x, z);
+        out.tx = x;
+        out.ty = y;
+        out.tz = z;
+        out.yaw_deg = atan2(r02, r22) * (180.0 / M_PI);
+        out.valid = 1;
+    }
+    return out;
 }
 
 int main(int argc, char **argv) {
@@ -57,14 +77,19 @@ int main(int argc, char **argv) {
     for (int i = 0; i < zarray_size(detections); i++) {
         apriltag_detection_t *tag;
         zarray_get(detections, i, &tag);
-        double range = focal > 0 && tag->decision_margin >= 30 ? range_to_tag(tag, image, focal) : NAN;
+        tag_metric_t metric = (focal > 0 && tag->decision_margin >= 30)
+                              ? measure_tag(tag, image, focal) : (tag_metric_t){NAN, NAN, NAN, NAN, NAN, NAN, 0};
         printf("%s{\"id\":%d,\"margin\":%.3f,\"corners\":[", i ? "," : "", tag->id, tag->decision_margin);
         for (int j = 0; j < 4; j++) {
             printf("%s[%.3f,%.3f]", j ? "," : "", tag->p[j][0], tag->p[j][1]);
         }
         printf("],\"distance_m\":");
-        if (isfinite(range)) printf("%.6f", range);
-        else printf("null");
+        if (metric.valid && isfinite(metric.distance_m)) {
+            printf("%.6f,\"horizontal_m\":%.6f,\"pose_t\":[%.6f,%.6f,%.6f],\"pose_yaw_deg\":%.3f",
+                   metric.distance_m, metric.horizontal_m, metric.tx, metric.ty, metric.tz, metric.yaw_deg);
+        } else {
+            printf("null");
+        }
         printf("}");
     }
     printf("]}\n");

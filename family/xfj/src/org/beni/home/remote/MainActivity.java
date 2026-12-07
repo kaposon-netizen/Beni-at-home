@@ -27,7 +27,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.*;
 
-/** The remote can be selected as HOME through Android’s launcher settings. */
+/** Household remote app for XFJ handhelds; preserves the device's default HOME launcher. */
 public class MainActivity extends Activity {
     // Generated build config contains only the LAN URL and public certificate pin.
     volatile String baseUrl=BuildConfig.SERVER_URL;
@@ -186,7 +186,22 @@ public class MainActivity extends Activity {
         }
         panel.showDemoFrame(demoX,demoY,demoHeading,moving);
     }
-    void message(String text){ui.post(()->{hint.setText(text);TextView note=new TextView(this);note.setText(text);note.setTextSize(24);note.setTextColor(LightPalette.TEXT);note.setPadding(24,16,24,16);note.setBackgroundColor(LightPalette.PANEL);Toast toast=new Toast(this);toast.setView(note);toast.setDuration(Toast.LENGTH_SHORT);toast.show();});}
+    private volatile String hintText="";
+    private volatile long hintUntilMs=0;
+    String activeHint(){return SystemClock.elapsedRealtime()<hintUntilMs?hintText:"";}
+    void message(String text){
+        final String clean=text==null?"":text;
+        hintText=clean;
+        hintUntilMs=clean.isEmpty()?0:SystemClock.elapsedRealtime()+4000;
+        ui.post(()->{
+            if(hint!=null)hint.setText(clean);
+            if(panel!=null)panel.refresh();
+            if(!clean.isEmpty()){
+                Toast.makeText(this,clean,Toast.LENGTH_SHORT).show();
+                ui.postDelayed(()->{if(!isFinishing()&&!isDestroyed()&&panel!=null)panel.refresh();},4050);
+            }
+        });
+    }
     void pair(){
         final String candidate=url.getText().toString().trim(), pin=code.getText().toString().trim();
         if(!candidate.equals("http://127.0.0.1:18770")&&!candidate.equals(BuildConfig.SERVER_URL)){message("仅允许本机 USB 地址或预先配置信任证书的家庭地址");return;}
@@ -224,7 +239,7 @@ public class MainActivity extends Activity {
         commands.execute(()->{
             try{
                 if(generation!=controlGeneration.get())return;
-                JSONObject result=json("/api/remote/command",new JSONObject().put("action","autophoto").put("enabled",enabled),8000);
+                JSONObject result=json("/api/remote/command",new JSONObject().put("action","autophoto").put("enabled",enabled).put("stop_any",!enabled),8000);
                 photoActive=result.getBoolean("active");
                 message(photoActive?"固定机位自动拍摄已开启":"自动拍摄已结束");
             }catch(Exception error){message(error.getMessage());}
@@ -313,7 +328,7 @@ public class MainActivity extends Activity {
             serverReachable=true;
             connected=device.optBoolean("connected");preview=device.optBoolean("preview");
             if(!preview)frameAvailable=false;
-            if(!photoPending)photoActive=value.optBoolean("remote_photo_active");
+            if(!photoPending)photoActive=value.optBoolean("autophoto_active",value.optBoolean("remote_photo_active"));
             canMove=control!=null&&control.optBoolean("can_move")&&preview&&value.optDouble("frame_age_s",999)<=.75;
             if(!canMove)clearHeld();
             if(armed&&(control==null||!control.optBoolean("armed")||!control.optString("owner").equals("remote:"+clientId))){controlGeneration.incrementAndGet();armed=false;lease="";clearHeld();}
@@ -421,19 +436,50 @@ public class MainActivity extends Activity {
         ui.post(()->{if(visible&&voiceGeneration==generation)showAnswer(result);});
     }
 
+    private static String suggestionLabel(String suggestion){
+        switch(suggestion){
+            case "stand": return "起身";
+            case "fold": return "收纳";
+            case "forward": return "前进一步";
+            case "backward": return "后退一步";
+            case "turn_left": return "向左转";
+            case "turn_right": return "向右转";
+            case "jump": return "跳跃";
+            case "preview_on": return "开启镜头画面";
+            case "preview_off": return "关闭镜头画面";
+            case "photo": return "拍照";
+            case "look": return "看向我";
+            case "halt": return "立即暂停";
+            default: return "";
+        }
+    }
+
+    private void runVoiceAction(String suggestion,String label){
+        int generation=controlGeneration.get();
+        commands.execute(()->{
+            if(generation!=controlGeneration.get()||!visible||haltPending)return;
+            try{
+                JSONObject reply=json("/api/remote/command",
+                    new JSONObject().put("action","voice_action").put("command",suggestion).put("confirmed",true),12000);
+                message(reply.optString("message","已执行："+label));
+            }catch(Exception error){message(error.getMessage());}
+        });
+    }
+
     private void showAnswer(JSONObject result){
         String suggestion=result.optString("suggestion");
         String transcript=result.optString("transcript");
         String answer=result.optString("reply");
+        String label=suggestionLabel(suggestion);
         AlertDialog.Builder dialog=new AlertDialog.Builder(this);
-        if(suggestion.equals("stand")||suggestion.equals("fold")||suggestion.equals("halt")){
-            String label=suggestion.equals("stand")?"起身":suggestion.equals("fold")?"收纳":"立即暂停";
+        if(!label.isEmpty()){
             clearHeld();
-            dialog.setTitle("确认"+label).setMessage("识别到："+transcript)
+            String detail="识别到："+transcript+(suggestion.equals("jump")?"\n请确认 Beni 四周和上方留有空地。":"");
+            dialog.setTitle("确认"+label).setMessage(detail)
               .setNegativeButton("取消",null).setPositiveButton(label,(view,which)->{
                   if(!visible)return;
                   if(suggestion.equals("halt"))halt();
-                  else pose(suggestion);
+                  else runVoiceAction(suggestion,label);
               });
         }else dialog.setTitle("Beni 回答").setMessage(answer).setPositiveButton("关闭",null);
         dialog.show();
@@ -451,17 +497,23 @@ public class MainActivity extends Activity {
     }
     private byte[] request(String path,byte[] body,String contentType,int timeout)throws Exception{
         HttpURLConnection connection=open(path,timeout);
+        boolean completed=false;
         try{
             if(body!=null){connection.setRequestMethod("POST");connection.setDoOutput(true);connection.setFixedLengthStreamingMode(body.length);connection.setRequestProperty("Content-Type",contentType);try(OutputStream output=connection.getOutputStream()){output.write(body);}}
             int status=connection.getResponseCode();
-            if(status==204)return new byte[0];
+            if(status==204){completed=true;return new byte[0];}
             InputStream input=status<400?connection.getInputStream():connection.getErrorStream();
             ByteArrayOutputStream output=new ByteArrayOutputStream();
             if(input!=null)try(InputStream stream=input){byte[] buffer=new byte[8192];int n;while((n=stream.read(buffer))!=-1){output.write(buffer,0,n);if(output.size()>1100000)throw new IOException("响应过大");}}
+            completed=true;
             byte[] raw=output.toByteArray();
             if(status>=400){String error="家庭服务返回 "+status;try{error=new JSONObject(new String(raw,"UTF-8")).optString("error",error);}catch(Exception ignored){}throw new IOException(error);}
             return raw;
-        }finally{connection.disconnect();}
+        }finally{if(!completed)connection.disconnect();}
+    }
+    @Override public void onBackPressed(){
+        if(panel!=null&&!panel.page.equals("drive")){panel.show("drive");return;}
+        super.onBackPressed();
     }
     void immersive(){getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY|View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);}
     void cancelPhysicalKeys(){voiceGeneration++;keyTrial.cancel();ui.removeCallbacks(voiceHold);physicalKeys.cancel();}

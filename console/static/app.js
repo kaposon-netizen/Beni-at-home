@@ -21,7 +21,7 @@ let maneuverFeedback = '';
 let controlLease = '', controlSequence = 0, posePending = null;
 let connectionExperiment = 'original', offlineCheckBusy = false;
 let wakeListener = null, wakeSuspended = false;
-let remoteControlOwner = false;
+let remoteControlOwner = false, navigationStandPending = false;
 let stereo = null;
 const stageNames = ['tls','webrtc','zenoh','h265'];
 const linkStages = {};
@@ -51,12 +51,121 @@ function badge(text, state = '') {
   $('connection').className = `pill ${state}`;
 }
 function send(message) {
-  if (stereo && !(message.type==='control_halt' && $('navigation-stereo')?.checked) && (message.type.startsWith('control_') || message.type.startsWith('sdk_'))) return;
+  const teachingControl = $('navigation-stereo')?.checked &&
+    ['control_arm', 'control_disarm', 'control_input', 'control_halt'].includes(message.type);
+  if (stereo && !teachingControl && (message.type.startsWith('control_') || message.type.startsWith('sdk_'))) return;
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
 }
 const sdkTools = initSDKTools(send, ()=>{
   if (controlArmed || controlPending) releaseControl('离开控制台，已停用手动遥控');
 });
+let mapRequestAt = 0, mapRequestId = 0, lastMapFix = null;
+let mapReplyHasId = false, mapRequestInvalidated = false;
+let savedMap = null, savedMapLoading = false;
+const mapMessage = (zh, en) => document.documentElement.lang === 'en' ? en : zh;
+
+function drawHomeMap(fix, stale) {
+  const ctx = $('home-map-canvas')?.getContext('2d');
+  if (!ctx) return;
+  const {width, height} = ctx.canvas;
+  ctx.clearRect(0, 0, width, height);
+  if (!fix?.outline?.nodes?.length) return;
+  const nodes = fix.outline.nodes;
+  const point = fix.position_m;
+  const depthCells = (fix.outline.depth_cells ?? []).map(([x, z]) => [(x + .5) / 10, 0, (z + .5) / 10]);
+  const points = point ? [...nodes, ...depthCells, point] : [...nodes, ...depthCells];
+  const xs = points.map(p => p[0]), zs = points.map(p => p[2]);
+  const x0 = Math.min(...xs), z0 = Math.min(...zs);
+  const dx = Math.max(...xs) - x0, dz = Math.max(...zs) - z0;
+  const scale = Math.min((width - 80) / Math.max(dx, .6), (height - 80) / Math.max(dz, .6));
+  const project = ([x, , z]) => [width / 2 + (x - x0 - dx / 2) * scale,
+                                 height / 2 - (z - z0 - dz / 2) * scale];
+  if (depthCells.length) {
+    ctx.fillStyle = '#d6ddd8';
+    const cellSize = scale / 10;
+    for (const cell of depthCells) {
+      const [x, y] = project(cell);
+      ctx.fillRect(x - cellSize / 2, y - cellSize / 2, cellSize, cellSize);
+    }
+    ctx.fillStyle = '#314d40';
+    ctx.font = '14px system-ui, sans-serif';
+    ctx.fillText(mapMessage('浅色方格：双目深度观测', 'Shaded cells: stereo depth observations'), 12, height - 12);
+  }
+  ctx.strokeStyle = '#607d70';
+  ctx.lineWidth = 4;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  nodes.forEach((p, i) => i ? ctx.lineTo(...project(p)) : ctx.moveTo(...project(p)));
+  ctx.stroke();
+  ctx.fillStyle = '#314d40';
+  ctx.font = '18px system-ui, sans-serif';
+  for (const [label, index] of Object.entries(fix.outline.stations)) {
+    const [x, y] = project(nodes[index]);
+    ctx.fillRect(x - 3, y - 3, 6, 6);
+    ctx.fillText(label, x + 8, y - 8);
+  }
+  if (!point) return;
+  const [x, y] = project(point);
+  const [right, , forward] = fix.forward_axis_world;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(Math.atan2(right, forward));
+  ctx.fillStyle = stale ? '#77736e' : '#b93d27';
+  ctx.beginPath();
+  ctx.moveTo(0, -14);
+  ctx.lineTo(10, 9);
+  ctx.lineTo(0, 5);
+  ctx.lineTo(-10, 9);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function markHomeMapUnavailable() {
+  mapRequestInvalidated = true;
+  if (mapReplyHasId) mapRequestAt = 0;
+  text('home-map-status', mapMessage('未定位 · 请开启双目导航预览', 'Location unavailable · enable stereo navigation preview'));
+  drawHomeMap(lastMapFix ?? savedMap, true);
+}
+
+$('home-map')?.addEventListener('toggle', async ({currentTarget}) => {
+  if (!currentTarget.open || savedMapLoading) return;
+  savedMapLoading = true;
+  try {
+    const response = await fetch('/api/navigation/map');
+    if (!response.ok) return;
+    const map = await response.json();
+    savedMap = map.outline ? map : null;
+    if (!lastMapFix) drawHomeMap(savedMap, true);
+  } catch {
+    // Live positioning remains available even if the saved map cannot be loaded.
+  } finally {
+    savedMapLoading = false;
+  }
+});
+
+setInterval(() => {
+  if (!$('home-map')?.open || $('console-view').hidden || document.hidden) return;
+  if (!ready || !previewEnabled || !$('navigation-stereo')?.checked) {
+    markHomeMapUnavailable();
+    return;
+  }
+  if (mapRequestAt && performance.now() - mapRequestAt < 2200) return;
+  if (mapRequestAt) {
+    text('home-map-status', mapMessage('定位更新超时', 'Location update timed out'));
+    drawHomeMap(lastMapFix, true);
+    // Older services omit the ID. Drain their single outstanding reply first.
+    if (!mapReplyHasId) {
+      mapRequestInvalidated = true;
+      return;
+    }
+  }
+  mapRequestInvalidated = false;
+  mapRequestAt = performance.now();
+  send({type: 'navigation_map_position', request_id: ++mapRequestId});
+}, 1300);
+
 function renderStageTimes(now = performance.now()) {
   for (const name of stageNames) {
     const stage = linkStages[name];
@@ -171,7 +280,8 @@ async function startPeer(token) {
   pc = peer;
   peer.ontrack = event => {
     if (token !== generation) return;
-    const stream = event.streams[0] ?? new MediaStream([event.track]);
+    // Both camera tracks may share an MSID. Bind each player to its own receiver track.
+    const stream = new MediaStream([event.track]);
     if (stereo && event.transceiver === peer.getTransceivers()[1]) {
       stereo.track(stream);
       return;
@@ -233,6 +343,8 @@ for (const [selected, other] of [['navigation-stereo','stereo-mode'], ['stereo-m
     if ($(selected).checked && $(other)) $(other).checked=false;
   });
 }
+let previewAutoClose = localStorage.getItem('beni-preview-auto-close') === 'on';
+$('preview-auto-close').checked = previewAutoClose;
 async function connect({powerOnly = false, wakeTicket = ''} = {}) {
   if (offlineCheckBusy) return;
   if ((powerOnly || wakeTicket) && active) return;
@@ -243,7 +355,7 @@ async function connect({powerOnly = false, wakeTicket = ''} = {}) {
     notice('静态双目采集需要支持 H.265 的浏览器。',true);
     return;
   }
-  stereo=wantStereo?createStereoSession():null;
+  stereo=wantStereo?createStereoSession(previewActivity):null;
   connectionExperiment=(powerOnly||wakeTicket||stereo)?'original':$('preview-experiment').value;
   videoExperiment(connectionExperiment); // Validate before opening any connection.
   generation += 1;
@@ -266,6 +378,28 @@ async function connect({powerOnly = false, wakeTicket = ''} = {}) {
   if(powerOnly)params.set('mode','power');
   if(stereo)params.set('mode',navigation?'navigation':'stereo');
   if(wakeTicket)params.set('wake',wakeTicket);
+  if (wantStereo) {
+    try {
+      // The previous WebSocket can close before the server releases its SDK observer.
+      const deadline = performance.now() + 8000;
+      while (token === generation && active) {
+        const response = await fetch('/api/info', {cache:'no-store', signal:AbortSignal.timeout(1500)});
+        if (token !== generation || !active) return;
+        if (!response.ok) throw new Error('本地控制台状态读取失败');
+        const info = await response.json();
+        if (token !== generation || !active) return;
+        if (info.busy === false) break;
+        if (performance.now() >= deadline) throw new Error('上一条 SDK 会话仍在使用，请等待释放后再连接双目');
+        notice('等待当前 SDK 会话释放…');
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    } catch (error) {
+      if (token === generation && active) disconnect(error.message, true);
+      return;
+    }
+    if (token !== generation || !active) return;
+  }
+  if (!previewAutoClose && !powerOnly && !wakeTicket) params.set('preview_auto_close','0');
   ws = new WebSocket(`ws://${location.host}/ws${params.size?'?'+params:''}`);
   ws.binaryType = 'arraybuffer';
   ws.onmessage = async event => {
@@ -332,6 +466,7 @@ async function connect({powerOnly = false, wakeTicket = ''} = {}) {
           $('preview').textContent = previewEnabled ? '关闭预览' : '开启预览';
           $('preview').dataset.active = String(previewEnabled);
           if (!previewEnabled) {
+            markHomeMapUnavailable();
             stopFirstFrameObservation();
             if (message.reason === 'initial') showStage('h265','idle','未开启');
             else endStage('h265','stopped',linkStages.h265?.state === 'running' ? '已关闭，未收到首帧' : '预览已关闭');
@@ -355,22 +490,49 @@ async function connect({powerOnly = false, wakeTicket = ''} = {}) {
               if (previewEnabled && epoch===previewGeneration) notice('请点击视频区域开始播放。');
             });
           }
-          if(document.hidden&&previewEnabled&&!voicePreview)requestPreview(false,'hidden');
+          if(previewAutoClose&&document.hidden&&previewEnabled&&!voicePreview)requestPreview(false,'hidden');
           log(message.reason==='initial'?'视频预览默认关闭，等待手动开启':previewEnabled?'机器人已确认开启预览':'机器人已确认关闭预览');
           break;
         }
         case 'preview_error':
           previewPending=null; previewEnabled=message.enabled;
-          if (!previewEnabled) voicePreview=false;
+          if (!previewEnabled) {
+            voicePreview = false;
+            markHomeMapUnavailable();
+          }
           if (!previewEnabled) endStage('h265','error','预览未开启');
           $('preview').disabled=!ready || (!previewEnabled && !!stereo && !stereo.canPreview && !$('navigation-stereo')?.checked);
           $('preview').textContent=previewEnabled?'关闭预览':'开启预览';
           $('preview').dataset.active = String(previewEnabled);
           notice(message.message,true); log(message.message);
           break;
+        case 'navigation_map_position': {
+          if (!mapRequestAt) break;
+          if (message.request_id === mapRequestId) mapReplyHasId = true;
+          else if (mapReplyHasId || message.request_id != null) break;
+          mapRequestAt = 0;
+          if (mapRequestInvalidated || !ready || !previewEnabled || !$('navigation-stereo')?.checked) break;
+          if (message.outline?.nodes?.length) {
+            if (!message.error || lastMapFix?.outline?.version !== message.outline.version
+                || lastMapFix?.display_only !== message.display_only || !lastMapFix?.position_m) {
+              lastMapFix = message;
+            }
+          }
+          text('home-map-status', message.error
+            ? (lastMapFix?.position_m ? mapMessage('最后确认的位置 · ', 'Last confirmed position · ')
+              : message.display_only ? mapMessage('示教草图 · ', 'Teaching draft · ') : '') + message.error
+            : message.display_only ? mapMessage('已定位 · 示教草图', 'Located · teaching draft')
+              : mapMessage('已定位 · 示教轨迹', 'Located · recorded route'));
+          drawHomeMap(lastMapFix, Boolean(message.error));
+          break;
+        }
         case 'navigation_snapshot': {
-          const frame=stereo?.snapshot();
-          send({type:'navigation_frame',request:message.request,frame});
+          // Keep large PNGs off the WebSocket used for joystick and device data.
+          Promise.resolve(stereo?.snapshot()).then(frame=>fetch('/api/navigation/frame', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-Beni-Frame-Request': message.request},
+            body: JSON.stringify(frame ?? null),
+          })).catch(() => {}); // The matching server request has a bounded timeout.
           break;
         }
         case 'sensor_batches':
@@ -379,6 +541,7 @@ async function connect({powerOnly = false, wakeTicket = ''} = {}) {
         case 'telemetry':
           groups = message.groups; serverOffset = message.server_time * 1000 - Date.now();
           faultsPending = message.faults_pending;
+          stereo?.recordTelemetry?.(groups);
           lastMessageAt = Date.now();
           $('messages').textContent = `${message.messages.toLocaleString()} 条`;
           if (message.control) {
@@ -422,6 +585,11 @@ async function connect({powerOnly = false, wakeTicket = ''} = {}) {
           renderControl();
           if (controlArmed) sendControlInput();
           break;
+        case 'navigation_stand_result':
+          navigationStandPending=false;
+          controlMessage(message.message,!message.confirmed);
+          renderControl();
+          break;
         case 'control_error':
           controlPending = false;
           if (maneuverPending) maneuverFeedback = message.message;
@@ -460,9 +628,13 @@ function disconnect(message = '已断开连接。', error = false) {
   }
   text('link-attempt',error?'上次连接中断':'上次连接');
   clearTimeout(connectTimer);connectTimer=null;
-  remoteControlOwner=false;
+  remoteControlOwner=navigationStandPending=false;
   releaseControl('连接结束，遥控已停用');
   active = ready = previewEnabled = voicePreview = false;
+  lastMapFix = null;
+  mapRequestAt = 0;
+  mapReplyHasId = false;
+  markHomeMapUnavailable();
   sdkTools.reset();
   previewPending = null;
   generation += 1;
@@ -604,8 +776,10 @@ function showKeys() {
 }
 function sendControlInput() {
   if (!controlArmed || !controlLease) return;
-  send({type:'control_input',lease:controlLease,sequence:++controlSequence,
-    sent_at:Date.now(),axes:controlAxes()});
+  const input={type:'control_input',lease:controlLease,sequence:++controlSequence,
+    sent_at:Date.now(),axes:controlAxes()};
+  send(input);
+  stereo?.recordInput?.(input);
 }
 function releaseControl(message='遥控已停用') {
   const wasActive = controlArmed || controlWanted;
@@ -616,30 +790,42 @@ function releaseControl(message='遥控已停用') {
   controlMessage(message); renderControl();
 }
 function renderControl() {
-  $('control-arm').disabled=!!stereo||!ready||controlPending||remoteControlOwner;
+  const robot=values('Robot'), scheduler=values('Scheduler');
+  const teachingReady = $('navigation-stereo')?.checked && previewEnabled && stereo?.canPreview && robot?.robot_state === 3;
+  $('control-arm').disabled=(!!stereo&&!controlArmed&&!teachingReady)||!ready||controlPending||remoteControlOwner;
+  if ($('pilot-mode-note')) $('pilot-mode-note').textContent = !stereo ? '' :
+    ($('navigation-stereo')?.checked
+      ? '双目导航会话：开启预览后可低速前后移动。松开前后方向键可原地转向。完整遥控请使用普通连接。'
+      : '双目静态采集会话。完整遥控请使用普通连接。');
   $('turn-power').disabled=controlArmed||controlPending||remoteControlOwner;
-  $('control-arm').textContent=controlPending?'正在启用…':controlArmed?'停用遥控':'启用遥控';
+  $('control-arm').textContent=controlPending?'正在启用…':controlArmed?'停用遥控':stereo?'启用低速示教':'启用遥控';
   $('control-badge').textContent=controlArmed?'已启用':controlPending?'正在启用':'未启用';
   $('control-badge').classList.toggle('enabled',controlArmed);
   $('halt').disabled=!ready||(!!stereo&&!$('navigation-stereo')?.checked);
-  const robot=values('Robot'), scheduler=values('Scheduler');
   const pmu=values('Pmu');
   const bits=pmu?.power_bits;
   const batteryOnly=Number.isInteger(bits)&&bits>=0&&bits<=255&&(bits&3)===0;
-  $('confirm-manual-unplugged').hidden=!ready||!!stereo||bits!==1||manualUnplugged||remoteControlOwner;
+  $('confirm-manual-unplugged').hidden=!ready||(!!stereo&&!$('navigation-stereo')?.checked)||bits!==1||manualUnplugged||remoteControlOwner;
   $('confirm-manual-unplugged').disabled=controlPending;
   const posturePowerReady=batteryOnly||(manualUnplugged&&bits===1);
-  $('stand').disabled=!posturePowerReady||!controlArmed||maneuverPending||Boolean(posePending)||!robot||![0,3].includes(robot.robot_state??0)||!scheduler?.is_locked;
-  $('fold').disabled=!posturePowerReady||!controlArmed||maneuverPending||Boolean(posePending)||robot?.robot_state!==3;
+  const navStand = stereo && $('navigation-stereo')?.checked;
+  const standEnabled = navStand ? !controlArmed && ready && !navigationStandPending && !remoteControlOwner && !scheduler?.is_paused
+    && robot?.robot_state===0 && Number.isFinite(robot.velocity) && Math.abs(robot.velocity)<=10 : controlArmed && !stereo;
+  $('stand').disabled=!posturePowerReady||!standEnabled||maneuverPending||Boolean(posePending)||!robot||![0,3].includes(robot.robot_state??0)||!scheduler?.is_locked;
+  $('fold').disabled=!!stereo||!posturePowerReady||!controlArmed||maneuverPending||Boolean(posePending)||robot?.robot_state!==3;
   const inputAvailable=controlArmed&&canMove&&!posePending&&!maneuverPending;
   for(const {pad} of joysticks) pad.disabled=!inputAvailable;
   const blocker = maneuverBlocker(pmu, robot, scheduler, batteryOnly);
   const longJumpMoving = !Number.isFinite(robot?.velocity) || Math.abs(robot.velocity) >= 10;
   const longJumpReason = '立定跳远需要平移速度低于 0.10 米/秒。';
+  const pilotHadFocus = $('pilot')?.contains(document.activeElement);
   for(const button of document.querySelectorAll('[data-maneuver]')) {
     const reason = blocker || (button.dataset.maneuver === 'long_jump' && longJumpMoving ? longJumpReason : '');
     button.disabled = Boolean(reason);
     button.title = reason;
+  }
+  if (pilotHadFocus && (controlArmed || controlPending) && !$('pilot').contains(document.activeElement)) {
+    $('pilot').focus({preventScroll:true});
   }
   text('maneuver-status', maneuverPending && maneuverFeedback ? maneuverFeedback :
     blocker || maneuverFeedback || (longJumpMoving ? longJumpReason : '松开方向键和摇杆，清空周围及上方空间后再操作。'));
@@ -650,7 +836,7 @@ function maneuverBlocker(pmu, robot, scheduler, batteryOnly) {
   if (remoteControlOwner) return '其他终端正在控制 Beni。';
   if (!Number.isInteger(pmu?.power_bits) || pmu.power_bits < 0 || pmu.power_bits > 255) return '等待机身供电状态。';
   if (pmu.power_bits & 2) return '特技已停用：机身报告正在充电。';
-  if (!batteryOnly) return '特技已停用：机身仍报告外部供电（未充电）。普通遥控的拔线确认仅适用于普通动作。';
+  if (!batteryOnly && !(pmu.power_bits===1 && manualUnplugged)) return '特技已停用：机身报告外部供电，请核对本次连接的拔线状态。';
   if (!Number.isInteger(pmu.soc) || pmu.soc < 0 || pmu.soc > 100) return '等待机身电量。';
   if (pmu.soc < 25) return `电量 ${pmu.soc}%，特技需要至少 25%。`;
   if (values('HmsSnapshot')?.faults?.some(fault=>['0xF0010005','0xF0010006'].includes(fault.code)))
@@ -664,7 +850,16 @@ function maneuverBlocker(pmu, robot, scheduler, batteryOnly) {
   return '';
 }
 function requestPose(action) {
-  if (!controlArmed||$(action==='stand'?'stand':'fold').disabled) return;
+  if ($(action==='stand'?'stand':'fold').disabled) return;
+  if (stereo) {
+    if (action==='stand' && $('navigation-stereo')?.checked && ready && !navigationStandPending) {
+      $('pilot').focus({preventScroll:true});
+      navigationStandPending=true; renderControl();
+      send({type:'navigation_stand'});
+    }
+    return;
+  }
+  if (!controlArmed) return;
   clearKeys(); sendControlInput();
   $('pilot').focus({preventScroll:true});
   posePending=action; renderControl();
@@ -696,6 +891,7 @@ for(const button of document.querySelectorAll('[data-maneuver]')) {
   button.addEventListener('click',()=>{
     if(button.disabled||maneuverPending)return;
     if(Object.values(controlAxes()).some(Boolean)){maneuverFeedback='请先松开方向键和摇杆，再请求跳跃或空翻。';renderControl();return;}
+    $('pilot').focus({preventScroll:true});
     maneuverPending=true;
     maneuverFeedback='正在核对机身和电量…';
     renderControl();
@@ -704,8 +900,17 @@ for(const button of document.querySelectorAll('[data-maneuver]')) {
 }
 document.addEventListener('keydown',event=>{
   if (event.code==='Escape'&&(controlArmed||controlPending)) {event.preventDefault();releaseControl("已按 Esc 停用遥控");return;}
-  if (!controlArmed||editableTarget(event.target)||event.metaKey||event.ctrlKey||event.altKey
+  if (editableTarget(event.target)||event.metaKey||event.ctrlKey||event.altKey
       ||!$('pilot').contains(document.activeElement)) return;
+  if (!controlArmed && !(event.code==='Space' && navigationStandPending)) return;
+  if (controlArmed && event.code==='KeyT' && stereo && $('navigation-stereo')?.checked) {
+    const record=$('stereo-record');
+    if (record && !record.disabled) {
+      event.preventDefault();
+      if (!event.repeat) record.click();
+    }
+    return;
+  }
   if (![...AXIS_KEYS,...ACTION_KEYS].includes(event.code)) return;
   event.preventDefault();
   if (event.repeat) return;
@@ -752,7 +957,7 @@ window.addEventListener('blur',()=>releaseControl('页面失去焦点，遥控�
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden) {
     releaseControl('页面已隐藏，遥控已停用');
-    if(ready&&!voicePreview&&(previewEnabled||previewPending===true))requestPreview(false,'hidden');
+    if(previewAutoClose&&ready&&!voicePreview&&(previewEnabled||previewPending===true))requestPreview(false,'hidden');
   }
 });
 document.addEventListener('focusin',event=>{
@@ -909,6 +1114,11 @@ function previewActivity() {
 }
 for(const type of ['pointerdown','pointermove','keydown','wheel'])document.addEventListener(type,previewActivity,{passive:true});
 $('preview').addEventListener('click',()=>requestPreview(!previewEnabled));
+$('preview-auto-close').addEventListener('change',()=>{
+  previewAutoClose=$('preview-auto-close').checked;
+  localStorage.setItem('beni-preview-auto-close',previewAutoClose?'on':'off');
+  if(ready)send({type:'preview_auto_close',enabled:previewAutoClose});
+});
 $('fullscreen').addEventListener('click',()=>{
   if(document.fullscreenElement) document.exitFullscreen(); else $('video-stage').requestFullscreen().catch(()=>{});
 });
@@ -1055,7 +1265,7 @@ async function loadFamilyData(){
 }
 if($('tool-data')){
   const pin=()=>$('data-pin').value.trim();
-  const requirePin=()=>{if(!pin())throw Error('请先填写 4 到 12 位数字口令');return pin();};
+  const requirePin=()=>{if(!pin())throw Error('请先填写 6 到 12 位数字口令');return pin();};
   $('data-lock-form').addEventListener('submit',dataRun('data-lock-result',async event=>{
     event.preventDefault();
     const result=await dataRequest({action:'unlock',pin:requirePin()});

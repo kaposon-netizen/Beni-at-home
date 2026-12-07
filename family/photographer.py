@@ -11,6 +11,8 @@ import math
 ZERO={"forward":0.,"turn":0.,"yaw":0.,"pitch":0.}
 CAPTURE_FILES = {'none': (), 'photo': ('photo.jpg',), 'video': ('clip.mp4',),
                  'both': ('photo.jpg', 'clip.mp4')}
+PHOTO_DECISION_BUDGET = .85  # From the preview capture timestamp, including transport and queueing.
+SHOWCASE_VOTE_AGE = 5.0  # Recheck near-identical shots at least this often.
 SUBJECT_MAX_AGE = .30
 SCENE_MAX_AGE = 15.
 CAMERA_MOVE_MAX_AGE = 8.
@@ -136,6 +138,106 @@ def spotlight_target(now, latest, targets, *, group_framing=False):
     if any(candidate == selected or body == body_index for _, candidate, body in matches[1:]):
         return None
     return selected
+
+
+def showcase_view(jpeg):
+    """Keep enough colour and local detail to distinguish two actions in the same room."""
+    import cv2
+    import numpy as np
+
+    image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
+    if image is None:
+        raise ValueError('无法读取展示画面')
+    height, width = image.shape[:2]
+    scale = min(1., 192/max(width, height))
+    return cv2.resize(image, (max(1, round(width*scale)), max(1, round(height*scale))), interpolation=cv2.INTER_AREA)
+
+
+def same_showcase_view(reference, current):
+    """Only carry a vote across near-identical pixels, allowing minor camera translation."""
+    import cv2
+    import numpy as np
+
+    if reference.shape != current.shape or min(current.shape[:2]) < 24:
+        return False
+    if np.array_equal(reference, current):
+        return True
+    height, width = current.shape[:2]
+    gray_ref = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gray_cur = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    (dx, dy), strength = cv2.phaseCorrelate(gray_ref, gray_cur)
+    if strength < .65 or abs(dx) > width*.045 or abs(dy) > height*.045:
+        return False
+    aligned = cv2.warpAffine(reference, np.float32([[1,0,dx],[0,1,dy]]), (width,height),
+                             borderMode=cv2.BORDER_REPLICATE)
+    # Smooth resampling edges before differencing and compare the actual overlap.
+    pad_x, pad_y = math.ceil(abs(dx)) + 1, math.ceil(abs(dy)) + 1
+    aligned = cv2.GaussianBlur(aligned, (5,5), .9)
+    current = cv2.GaussianBlur(current, (5,5), .9)
+    change = cv2.absdiff(aligned, current)[pad_y:-pad_y, pad_x:-pad_x].max(axis=2).astype(np.float32)
+    # Check a sliding local window as well as the whole shot. A changed hand or
+    # object must invalidate a vote even if all of the background still matches.
+    local = cv2.blur((change > 24).astype(np.float32), (9,9))
+    return change.mean() < 6 and local.max() < .32
+
+
+def local_photo_decision(observation, previous=None, *, centered=False, baseline=None, keep_clip=False):
+    """Judge the supplied JPEG using subject placement, exposure and edge detail."""
+    faces = valid_boxes(observation.get('faces', ()))
+    bodies = valid_boxes(observation.get('boxes', ()))
+    regions = faces or bodies
+    count = max(len(faces), len(bodies))
+    result = dict(capture='none', interesting=False, people_count=count, motion_observed=False,
+                  title='', reason='画面未检出清楚的人物', cue='none', reframe=False,
+                  detector=observation.get('source', 'macOS Vision'))
+    if not regions:
+        return result, None
+    left = min(r['x'] for r in regions)
+    right = max(r['x'] + r['w'] for r in regions)
+    top = min(r['y'] for r in regions)
+    bottom = max(r['y'] + r['h'] for r in regions)
+    group = dict(x=left, y=top, w=right-left, h=bottom-top, count=count)
+    if centered and abs(framing_error(group)[0]) > YAW_CENTER:
+        result['reason'] = '人物尚未居中'
+        return result, group
+    if (left < .01 or right > .99 or top < .01
+            or min(r['h'] for r in regions) < (.045 if faces else .16)):
+        result['reason'] = '人物过小或构图被裁切'
+        return result, group
+    if baseline and baseline['count'] == count and group_change(baseline, group) < .14:
+        result['reason'] = '已保留相同构图'
+        return result, group
+    if not faces and not confirmed_group(observation['captured_at'], observation, previous):
+        result['reason'] = '仅见人体，等待相邻帧确认'
+        return result, group
+
+    import cv2
+    import numpy as np
+    image = cv2.imdecode(np.frombuffer(observation['jpeg'], dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+    if image is None:
+        raise ValueError('无法读取候选照片')
+    h, w = image.shape
+    target = observation.get('showcase_region')
+    if target and len(target) == 4:
+        x,y,tw,th = target
+        patch = image[max(0,int(y*h)):min(h,int((y+th)*h)),max(0,int(x*w)):min(w,int((x+tw)*w))]
+        if min(patch.shape) >= 8 and np.percentile(patch,95)-np.percentile(patch,5) < 5:
+            # Nothing identifiable is visible between the pointing and supporting
+            # hands. A full-frame language model can infer an item from the pose.
+            result['showcase_evidence'] = 'unresolved_target'
+    for r in regions:
+        roi = image[int(r['y']*h):int((r['y']+r['h'])*h), int(r['x']*w):int((r['x']+r['w'])*w)]
+        if roi.size == 0:
+            return result, group
+        sample = cv2.resize(roi, (64, 64), interpolation=cv2.INTER_AREA)
+        if not 18 < sample.mean() < 238 or cv2.Laplacian(sample, cv2.CV_32F).var() < 18:
+            result['reason'] = '人物区域曝光或清晰度不足'
+            return result, group
+    motion = observation.get('motion', {}).get('kind') == 'person'
+    result.update(capture='both' if keep_clip or motion else 'photo', interesting=True,
+                  title='家庭留念', reason='人物清楚入镜，构图与曝光合适',
+                  motion_observed=motion, reframe=bool(bodies) and not motion)
+    return result, group
 
 
 def quick_moment(now, observations, baseline, *, centered=False):

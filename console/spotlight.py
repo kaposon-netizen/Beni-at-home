@@ -39,13 +39,13 @@ def current_tracking(observer):
     return packet.get("data", {})
 
 
-def require_auto_power(power):
+def require_auto_power(power, *, navigation_confirmed=False):
     bits = power.get("power_bits")
     if type(bits) is not int or not 0 <= bits <= 255:
         raise ValueError("我还没收到有效的电源状态，先留在原地。")
     if bits & 2:
         raise ValueError("机身报告正在充电，我先留在原地。")
-    if not motion_power_safe(bits):
+    if not motion_power_safe(bits) and not (navigation_confirmed and bits == 1):
         raise ValueError("机身仍报告外部供电，自动靠近和跟随暂时停用。")
     soc = power.get("soc")
     if type(soc) is not int or not 0 <= soc <= 100:
@@ -54,8 +54,8 @@ def require_auto_power(power):
         raise ValueError("电量不足百分之二十，自动跟随和靠近暂时停用。")
 
 
-def require_follow_conditions(observer, *, require_effective_avoidance=True):
-    require_auto_power(observer.latest["Pmu"]["data"])
+def require_follow_conditions(observer, *, require_effective_avoidance=True, navigation_confirmed=False):
+    require_auto_power(observer.latest["Pmu"]["data"], navigation_confirmed=navigation_confirmed)
     flags = observer.latest["Scheduler"]["data"].get("obstacle_avoidance_flags")
     if type(flags) is not int or not flags & 8:
         raise ValueError("设备还没报告可核验的避障状态，暂时不能自动移动。")
@@ -315,7 +315,7 @@ class Spotlight:
             return True
 
     def request_stop(self, owner=None):
-        if self.submode == 2 and self.owner and (owner is None or owner == self.owner):
+        if self.owner and (owner is None or owner == self.owner):
             self.stop_requested = True
 
     async def stop_follow(self, target):

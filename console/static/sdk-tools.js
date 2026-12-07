@@ -182,6 +182,15 @@ export function initSDKTools(send, onLeaveConsole) {
   });
   let ready=false, prepared=false, tracking=false, nextID=0, currentGroups={}, offset=0;
   let trackingStarted=0, lastStopID=0;
+  const cancelPendingTrack=()=>{
+    const pendingTrack=[...requests.values()].some(item=>TRACK.has(item.action));
+    if (tracking || pendingTrack) {
+      tracking=false; lastStopID=nextID;
+      send({type:'sdk_command',action:'track_stop',id:++nextID,data:{}});
+    }
+  };
+  window.addEventListener('blur',cancelPendingTrack);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)cancelPendingTrack();});
   const status=(text,error=false,quick=false)=>{
     const output=$(quick?'sdk-quick-feedback':'sdk-feedback');
     output.textContent=text;
@@ -246,6 +255,9 @@ export function initSDKTools(send, onLeaveConsole) {
     if (TRACK.has(action) && result.tracking===true && message.id>lastStopID && !document.hidden && document.hasFocus()) {
       tracking=true; trackingStarted=Date.now();
       send({type:'sdk_hold'});
+    } else if (TRACK.has(action) && result.tracking===true) {
+      tracking=false; lastStopID=nextID;
+      send({type:'sdk_command',action:'track_stop',id:++nextID,data:{}});
     }
     updateButtons();
   }

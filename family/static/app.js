@@ -58,8 +58,9 @@ async function refresh(){
     const decisions={none:'跳过',photo:'拍照',video:'录短片',both:'照片和短片'};
     const interaction=scene?.activity?({none:'保持安静',look:'可以请大家看镜头',show_work:'可以请展示作品'}[scene.cue]):'';
     $('analysis').textContent=scene?.reason?[decisions[scene.capture],scene.title,scene.reason,interaction].filter(Boolean).join(' · '):'等待画面。';
-    $('analysis-timing').hidden=!scene?.analysis_max_edge;
-    if(scene?.analysis_max_edge)$('analysis-timing').textContent=`每帧分析长边最多 ${scene.analysis_max_edge} px · ${scene.inference_s} 秒 · 保存使用完整图传分辨率`;
+    $('analysis-timing').hidden=scene?.decision_ms==null&&!scene?.analysis_max_edge;
+    if(scene?.decision_ms!=null)$('analysis-timing').textContent=`候选帧到选片决定 ${scene.decision_ms} ms`;
+    else if(scene?.analysis_max_edge)$('analysis-timing').textContent=`每帧分析长边最多 ${scene.analysis_max_edge} px · ${scene.inference_s} 秒 · 保存使用完整图传分辨率`;
     if(state.error)notice(state.error);
     const saved=state.autophoto?.saved_moment??state.autophoto?.yaw_moment;
     if(saved&&saved!==shownMoment&&!galleryLoading){
@@ -285,6 +286,7 @@ $('close-demo').addEventListener('click',()=>{$('demo-panel').hidden=true;});
 const modelForm=$('ai-model-form');
 let savedModelSettings=null, editingModelKey=false;
 function localModelLabel(name){
+  if(name==='qwen4:35b-a3b')return 'Qwen4-35B-A3B · 3-bit';
   return name==='beni-gemma4-e2b:q4_0'?'Google Gemma 4 E2B · Q4_0':name;
 }
 function syncCloudModelFields(){
@@ -327,11 +329,12 @@ function renderModelSettings(data){
   fields.mode.value=force_local?'local':settings.mode;
   for(const key of ['provider','cloud_model','cloud_voice'])fields[key].value=settings[key];
   fields.api_key.value='';
-  for(const kind of ['local','vision','voice']){
-    const select=fields[kind];
+  {
+    const kind='local';
+    const select=fields.local;
     select.replaceChildren(new Option(localModelLabel(defaults[kind])+'（默认）',''));
     for(const {name,vision} of installed??[]){
-      if(kind==='vision'&&vision===false)continue;
+      if(vision!==true)continue;
       select.add(new Option(localModelLabel(name),name));
     }
     if(settings[kind]&&![...select.options].some(option=>option.value===settings[kind])){
@@ -1271,13 +1274,14 @@ function showTodoDraft(text='',child=cid){
 let dialogueState={},dialoguePending=false,dialoguePolling=false,dialogueRevision=0;
 function renderDialogue(){
   const view=dialogueState;
+  const idleWakeStandby = Boolean(view.active && view.wake_mode && view.continuous && view.phase === 'armed');
   $('dialogue-wake').disabled=dialoguePending||view.active||(view.standby_enabled&&!view.standby_paused);
   $('dialogue-wake').textContent=view.standby_enabled?'恢复常驻唤醒':'开启语音唤醒';
-  $('dialogue-start').disabled=dialoguePending||view.active;
+  $('dialogue-start').disabled=dialoguePending||(view.active&&!idleWakeStandby);
   $('dialogue-stop').disabled=dialoguePending||view.phase==='stopping'||
     (!view.active&&(!view.standby_enabled||view.standby_paused));
-  $('dialogue-stop').textContent=view.standby_enabled?'暂停常驻唤醒':'结束对话';
-  $('dialogue-profile').disabled=dialoguePending||view.active;
+  $('dialogue-stop').textContent=(view.active&&!view.wake_mode)?'结束对话':(view.standby_enabled?'暂停常驻唤醒':'结束对话');
+  $('dialogue-profile').disabled=dialoguePending||(view.active&&!idleWakeStandby);
   $('dialogue-routing').textContent=view.routing_mode==='local'?'全本地问答':
     view.cloud_available?'本地优先，复杂问题按 AI 设置使用云端。':view.routing_mode?'当前使用本机问答，云端尚未就绪。':'';
   if(view.local_voice_model)$('dialogue-voice-model').textContent=localModelLabel(view.local_voice_model);
@@ -1667,9 +1671,11 @@ $('navigation-check').addEventListener('click',action(event=>runHousehold(event.
   const status=$('navigation-check-result');
   status.textContent='正在核对当前会话的导航数据…';
   try{
-    const {source,stations,calibrated}=await householdRequest('navigation_check');
+    const {source,stations,calibrated,stereo_reason}=await householdRequest('navigation_check');
     if(source==='main_landmark'){
       status.textContent=!calibrated?'主摄地标导航 · 请先标定主摄距离':stations.length?'主摄地标导航 · 当前可见 '+stations.join('、'):'主摄地标导航 · 当前未见可测距地标';
+      const reason={session_mode:'本次 SDK 连接未协商机身双目',missing_track:'机身未启用双目视频轨',missing_map:'缺少双目路线地图'}[stereo_reason];
+      if(reason) status.textContent=reason+'。'+status.textContent;
       return;
     }
     status.textContent=`已收到同步双目帧。地图观察点 ${stations.join('、')}`;
@@ -1852,7 +1858,7 @@ void startFamilyTools();
 setInterval(()=>{
   if (initialized && (familyViewOpen() || state?.autophoto?.active)) refresh().catch(()=>{});
 },2000);
-setInterval(()=>{if(!albumView.hidden&&!document.hidden&&(recordView==='log'||recordPending||state?.feed.director||state?.autophoto?.active))void gallery();},3000);
+setInterval(()=>{if(!albumView.hidden&&!document.hidden&&(recordView==='log'||recordPending||state?.feed?.director||state?.autophoto?.active))void gallery();},3000);
 
 async function refreshHomeCapabilities(){
   if(document.hidden || $('console-view').hidden || refreshHomeCapabilities.pending)return;

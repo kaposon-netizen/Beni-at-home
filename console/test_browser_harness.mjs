@@ -39,7 +39,8 @@ export function harness() {
   for(const id of ['control-arm','stand','fold','halt','drive-pad','gimbal-pad'])element(id).inPilot=true;
   const maneuvers=['jump','long_jump','flip_forward','flip_back','flip_left','flip_right'].map(maneuver=>
     Object.assign(element(maneuver),{dataset:{maneuver},inPilot:true}));
-  document={hidden:false,activeElement:pilot,hasFocus:()=>true,
+  element('home-map-canvas').getContext=()=>null;
+  document={documentElement:{lang:'zh'},hidden:false,activeElement:pilot,hasFocus:()=>true,
     getElementById:element,createElement:()=>element(`generated-${elements.size}`),
     createTextNode:value=>({textContent:String(value)}),
     querySelectorAll:selector=>selector==='[data-maneuver]'?maneuvers:[],

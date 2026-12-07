@@ -163,9 +163,9 @@ class BufferedReply:
 
     def discard(self):
         self.discarded = True
-        # Finish reading an in-flight TTS request so the resident worker's pipe stays aligned.
-        if not self.rendering:
-            self.task.cancel()
+        # VoiceSession closes the request and drains its pipe on cancellation.
+        # An obsolete clause must release the synthesizer for the real answer.
+        self.task.cancel()
 
     async def audio(self):
         while (block := await self.frames.get()) is not None:

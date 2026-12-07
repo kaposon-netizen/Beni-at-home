@@ -189,9 +189,11 @@ class KeepsakeCandidate:
 def keepsake_candidate(observations, now, since, *, photo_only=False):
     recent = [p for p in observations if max(since,now-2.4) <= p['captured_at'] <= now
               and not p.get('error') and 'jpeg' in p]
-    if len(recent) < 5 or now-recent[-1]['captured_at'] > .5:
+    if len(recent) < 3 or now-recent[-1]['captured_at'] > .5:
         return None
-    window = [p for p in recent if p['captured_at'] >= recent[-1]['captured_at']-1.08]
+    window = [p for p in recent if p['captured_at'] >= recent[-1]['captured_at']-.75]
+    if window and window[0] is recent[0] and window[0].get('motion',{}).get('kind') == 'unknown':
+        window = window[1:]  # The first frame has no predecessor for optical flow.
     if not window or any(p.get('motion',{}).get('kind') not in ('still','person') for p in window):
         return None
     events = [p for p in window if p['motion']['kind'] == 'person']
@@ -201,12 +203,12 @@ def keepsake_candidate(observations, now, since, *, photo_only=False):
     if not people:
         return None
     clear = [p for p in even_frames if len(valid_boxes(p['faces'])) >= people]
-    photo = best_family_frame(clear,recent[0]['captured_at'],recent[-1]['captured_at'],people)
+    photo = best_family_frame(clear,now-.65,recent[-1]['captured_at'],people)
     if not moving:
         # A single local movement is too weak for video, but it can be the
         # start of an action. Wait before spending the current slot on a still.
         if (not photo_only or not photo or any(p['motion']['kind']=='person' for p in even_frames)
-                or len(clear)<3 or clear[-1]['captured_at']-clear[0]['captured_at'] < .65):
+                or len(clear)<3 or clear[-1]['captured_at']-clear[0]['captured_at'] < .4):
             return None
     if moving:
         moment = events[-1]

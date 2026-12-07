@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from aiohttp import WSMsgType
 
-from control import MANEUVERS, ControlState, StopFrameResult, checked_input, control_gate, motion_power_safe, neutral_axes, pack_joystick
+from control import MANEUVERS, VOICE_GIMBAL_OWNER, ControlState, StopFrameResult, checked_input, control_gate, motion_power_safe, neutral_axes, pack_joystick
 from family_bridge import dispatch
 from protocol import TYPES, encode
 from server import Observer
@@ -198,6 +198,176 @@ class ControlLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.observer.close()
 
+    async def test_stereo_navigation_confirmation_scope_and_power_transitions(self):
+        obs = self.observer
+        obs.stereo = obs.navigation = obs.navigation_unplugged = True
+        obs.latest["Pmu"]["data"]["power_bits"] = 1
+        self.assertIsNotNone(obs.gate(active=True))
+        obs.control_owner = obs.stereo_drive_owner = "auto:hunt:test"
+        self.assertIsNone(obs.gate(active=True))
+        obs.latest["Pmu"]["received_at"] -= 6
+        self.assertIsNotNone(obs.gate(active=True))
+        obs.accept_sample("device/status/pmu/osd_status", encode("Pmu", {"soc":37,"power_bits":11}))
+        self.assertFalse(obs.navigation_unplugged)
+        obs.accept_sample("device/status/pmu/osd_status", encode("Pmu", {"soc":37,"power_bits":1}))
+        self.assertIsNotNone(obs.gate(active=True))
+
+    async def test_desktop_teaching_reports_current_unplugged_confirmation(self):
+        obs = self.observer
+        obs.stereo = obs.navigation = obs.navigation_unplugged = True
+        obs.navigation_receiving_track = True
+        obs.latest["Pmu"]["data"]["power_bits"] = 1
+        await obs._enable_control(obs.control_generation, .20)
+        self.assertIn("低速示教已启用", obs.ws.messages[-1]["reason"])
+        self.assertIsNone(obs.gate(active=True))
+        obs.accept_sample("device/status/pmu/osd_status", encode("Pmu", {"soc": 37, "power_bits": 11}))
+        self.assertFalse(obs.navigation_unplugged)
+        self.assertIsNotNone(obs.gate(active=True))
+
+    async def test_existing_manual_lease_reports_the_scoped_navigation_confirmation(self):
+        obs = self.observer
+        obs.stereo = obs.navigation = obs.navigation_unplugged = True
+        obs.latest["Pmu"]["data"]["power_bits"] = 1
+        obs.stereo_drive_owner = "auto:hunt:test"
+        for owner, expected, allowed in (("desktop", "运动受限", False),
+                                         ("auto:hunt:test", "拔线离座确认", True)):
+            with self.subTest(owner=owner):
+                obs.control_owner = owner
+                await obs._enable_control(obs.control_generation, .20)
+                report = obs.ws.messages[-1]
+                self.assertIn(expected, report["reason"])
+                self.assertEqual(report["can_move"], allowed)
+                self.assertFalse(self.publisher.words)
+                obs.control.disarm()
+
+    def prepare_navigation_dance(self):
+        obs = self.observer
+        obs.stereo = obs.navigation = True
+        obs.preview = False
+        obs.bridge_connection = "fixture"
+        obs.latest["Pmu"]["data"]["power_bits"] = 1
+        obs.latest["Scheduler"]["data"]["sub_mode_state"] = base64.b64encode(bytes([0,1,1,0,128,0,0,0,0])).decode()
+        obs.latest["Tracking"] = {"received_at": time.time(), "data": {"status": 0}}
+        obs.latest["Robot"]["data"].update(gimbal_angle=-1130, trip_odom_dis=1., roll_angle=0, pitch_angle=0)
+        for i in range(30):
+            obs.body_motion.observe(time.monotonic()-1.5+i*.05, obs.latest["Robot"]["data"])
+        return obs
+
+    def voice_action(self, action="dance"):
+        return dispatch(self.observer, {"action":"voice_motion","command":action,"owner":"parent:voice",
+                                        "connection":"fixture","voice_epoch":time.monotonic_ns()})
+
+    def seed_recovering_pitch(self):
+        obs = self.prepare_navigation_dance()
+        obs.navigation_unplugged = True
+        obs.body_motion.samples.clear()
+        robot = obs.latest["Robot"]["data"]
+        now = time.monotonic()
+        for i in range(30):
+            obs.body_motion.observe(now-1.5+i*.05, {**robot, "pitch_angle":-132 if i == 9 else 0})
+        return obs
+
+    async def test_voice_dance_waits_unarmed_for_old_tilt_to_leave_the_window(self):
+        obs = self.seed_recovering_pitch()
+        self.assertEqual(obs.body_motion.evaluate(time.monotonic())["state"], "unsafe")
+        task = asyncio.create_task(self.voice_action())
+        try:
+            await asyncio.sleep(.06)
+            self.assertFalse(obs.control.armed or obs.navigation_lock.locked() or self.publisher.words)
+            async with asyncio.timeout(4):
+                while not task.done():
+                    for packet in obs.latest.values():
+                        packet["received_at"] = time.time()
+                    obs.body_motion.observe(time.monotonic(), obs.latest["Robot"]["data"])
+                    await asyncio.sleep(.04)
+            self.assertTrue((await task)["stop_confirmed"])
+            self.assertTrue(self.publisher.words)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_voice_cancel_invalidates_dance_while_waiting_at_neutral(self):
+        self.seed_recovering_pitch()
+        task = asyncio.create_task(self.voice_action())
+        await asyncio.sleep(.02)
+        await self.voice_action("cancel")
+        with self.assertRaisesRegex(ValueError, "已取消"):
+            await task
+        self.assertFalse(self.publisher.words)
+
+    async def test_navigation_dance_publishes_only_bounded_yaw_and_releases(self):
+        obs = self.prepare_navigation_dance()
+        obs.navigation_unplugged = True
+
+        async def feed():
+            while True:
+                for packet in obs.latest.values():
+                    packet["received_at"] = time.time()
+                obs.body_motion.observe(time.monotonic(), obs.latest["Robot"]["data"])
+                await asyncio.sleep(.04)
+
+        feed_task = asyncio.create_task(feed())
+        try:
+            result = await self.voice_action()
+        finally:
+            feed_task.cancel()
+            await asyncio.gather(feed_task, return_exceptions=True)
+        self.assertTrue(result["stop_confirmed"])
+        self.assertEqual(result["stop_scope"], "gimbal")
+        self.assertFalse(obs.control.armed or obs.navigation_lock.locked() or obs.preview)
+        self.assertEqual(obs.control_owner, "desktop")
+        words = self.publisher.words
+        self.assertEqual({(word >> 22) & 2047 for word in words}, {940, 1000, 1060})
+        self.assertTrue(all((word & 2047, (word >> 11) & 2047) == (1000, 1000) for word in words))
+        self.assertEqual((words[-1] >> 22) & 2047, 1000)
+
+    async def test_navigation_dance_obeys_power_exclusive_ownership_and_static_capture(self):
+        obs = self.prepare_navigation_dance()
+        with self.assertRaisesRegex(ValueError, "外部供电"):
+            await self.voice_action()
+        self.assertEqual(obs.control_owner, "desktop")
+        obs.navigation_unplugged = True
+        for bits, reason in ((11, "充电"), (1, "新鲜")):
+            obs.latest["Pmu"]["data"]["power_bits"] = bits
+            obs.latest["Pmu"]["received_at"] = time.time() - (6 if bits == 1 else 0)
+            with self.assertRaisesRegex(ValueError, reason):
+                await self.voice_action()
+        obs.latest["Pmu"]["received_at"] = time.time()
+        async with obs.navigation_lock:
+            with self.assertRaisesRegex(ValueError, "导航"):
+                await self.voice_action()
+        obs.navigation_fix = {"direction":"forward", "observed_at":time.monotonic()}
+        with self.assertRaisesRegex(ValueError, "导航"):
+            await self.voice_action()
+        obs.navigation_fix = None
+        obs.control_owner = "remote:test"
+        with self.assertRaisesRegex(ValueError, "控制端"):
+            await self.voice_action()
+        self.assertEqual(obs.control_owner, "remote:test")
+        obs.control_owner = "desktop"
+        with self.assertRaisesRegex(ValueError, "未开放"):
+            await self.voice_action("forward")
+        obs.navigation = False
+        with self.assertRaisesRegex(ValueError, "静态采集"):
+            await self.voice_action()
+        self.assertFalse(self.publisher.words)
+
+    async def test_navigation_dance_aborts_on_replug(self):
+        obs = self.prepare_navigation_dance()
+        obs.navigation_unplugged = True
+        dance = asyncio.create_task(self.voice_action())
+        async with asyncio.timeout(1):
+            while not self.publisher.words:
+                await asyncio.sleep(.005)
+        self.assertEqual(obs.control_owner, VOICE_GIMBAL_OWNER)
+        obs.accept_sample("device/status/pmu/osd_status", encode("Pmu", {"soc":50, "power_bits":11}))
+        with self.assertRaisesRegex(ValueError, "取消|中断|充电"):
+            await dance
+        self.assertFalse(obs.control.armed or obs.navigation_lock.locked() or obs.navigation_unplugged)
+        self.assertEqual(obs.control_owner, "desktop")
+        self.assertEqual((self.publisher.words[-1] >> 22) & 2047, 1000)
+        self.assertNotIn(940, {(word >> 22) & 2047 for word in self.publisher.words})
+
     def arm(self, active=True):
         self.observer.latest = states(active=active)
         return self.observer.control.arm(locked=not active)
@@ -205,6 +375,76 @@ class ControlLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def input(self, lease, axes, seq=1, stamp=None):
         await self.observer.control_input({"lease": lease, "sequence": seq,
             "sent_at": time.time() * 1000 if stamp is None else stamp, "axes": axes})
+
+    async def test_normal_desktop_remote_keeps_drive_and_gimbal_without_preview(self):
+        observer = self.observer
+        observer.preview = False
+        lease = self.arm()
+        await self.input(lease, {"forward": 1, "turn": -1, "yaw": 1, "pitch": 0})
+        await observer.control_tick()
+        word = self.publisher.words[-1]
+        self.assertEqual(word & 2047, 1200)
+        self.assertEqual((word >> 11) & 2047, 800)
+        self.assertEqual((word >> 22) & 2047, 1200)
+        await self.input(lease, {"forward": 0, "turn": 0, "yaw": 0, "pitch": 0}, seq=2)
+        await observer.control_tick()
+        word = self.publisher.words[-1]
+        self.assertEqual(tuple((word >> bit) & 2047 for bit in (0, 11, 22)), (1000, 1000, 1000))
+
+    async def test_desktop_stereo_teaching_packs_forward_limit_and_neutral(self):
+        observer = self.observer
+        observer.stereo = observer.navigation = observer.navigation_receiving_track = True
+        lease = self.arm()
+        cases = ((1, 1, 0, 1080, 1000), (-1, 1, 0, 920, 1000),
+                 (1, 1, 10, 1040, 1000), (1, 1, 13, 1000, 1000),
+                 (0, -1, 0, 1000, 850), (0, 1, 0, 1000, 1150),
+                 (0, 1, 10, 1000, 1075), (0, -1, 13, 1000, 1000),
+                 (0, 0, 0, 1000, 1000))
+        for seq, (forward, turn, velocity, expected_forward, expected_turn) in enumerate(cases, 1):
+            observer.latest["Robot"]["data"]["velocity"] = velocity
+            await self.input(lease, {"forward": forward, "turn": turn, "yaw": 1, "pitch": 1}, seq)
+            await observer.control_tick()
+            word = self.publisher.words[-1]
+            self.assertEqual(word & 2047, expected_forward)
+            self.assertEqual((word >> 11) & 2047, expected_turn)
+            self.assertEqual((word >> 22) & 2047, 1000)
+
+    async def test_desktop_teaching_reduces_output_between_browser_inputs(self):
+        observer = self.observer
+        observer.stereo = observer.navigation = observer.navigation_receiving_track = True
+        lease = self.arm()
+        await self.input(lease, {"forward": 1, "turn": 0, "yaw": 0, "pitch": 0})
+        await observer.control_tick()
+        self.assertEqual(self.publisher.words[-1] & 2047, 1080)
+        observer.latest["Robot"]["data"]["velocity"] = 10
+        await observer.control_tick()
+        self.assertEqual(self.publisher.words[-1] & 2047, 1040)
+        observer.app["activity_log"] = Mock()
+        await observer.disable_control()
+        wire = next(call for call in observer.app["activity_log"].record.call_args_list
+                    if call.args[1] == "stereo_teaching_wire")
+        self.assertEqual(wire.args[3], "submitted")
+        self.assertEqual(wire.kwargs, dict(frames=5, neutral_frames=3, forward_min=1000,
+                                          forward_max=1080, turn_min=1000, turn_max=1000))
+        self.assertIsNone(observer.teaching_wire_summary)
+
+    async def test_desktop_teaching_reduces_rod_before_recorded_speed_spike(self):
+        observer = self.observer
+        observer.stereo = observer.navigation = observer.navigation_receiving_track = True
+        lease = self.arm()
+        await self.input(lease, {**neutral_axes(), "forward": 1})
+        robot = observer.latest["Robot"]["data"]
+        now = time.monotonic()
+        for offset, speed in ((-.194, 8), (-.097, 9), (0, 11)):
+            robot.update(velocity=speed, trip_odom_dis=0., roll_angle=0, pitch_angle=0)
+            observer.body_motion.observe(now + offset, robot)
+        await observer.control_tick()
+        self.assertEqual(self.publisher.words[-1] & 2047, 1000)
+        self.assertTrue(observer.control.armed)
+        robot["velocity"] = 17
+        await observer.control_tick()
+        self.assertFalse(observer.control.armed)
+        self.assertTrue(self.publisher.words[-1] & (1 << 58))
 
     async def test_manual_handoff_invalidates_pending_voice_and_autonomous_motion(self):
         observer = self.observer
@@ -469,8 +709,17 @@ class ControlLifecycleTests(unittest.IsolatedAsyncioTestCase):
         observer.manual_unplugged = True
         self.assertIsNone(observer.gate(active=True))
         for action in MANEUVERS:
-            with self.assertRaisesRegex(ValueError, "外部供电"):
-                await observer.request_maneuver(action, lease)
+            self.assertIsNone(observer.maneuver_gate(action))
+        for owner in ("parent:voice", "remote:household"):
+            with self.subTest(owner=owner):
+                observer.control_owner = owner
+                with self.assertRaisesRegex(ValueError, "外部供电"):
+                    await observer.request_maneuver("jump", lease, owner=owner)
+                self.assertIsNone(observer.control.maneuver)
+        observer.control_owner = "desktop"
+        observer.manual_unplugged = False
+        with self.assertRaises(ValueError):
+            await observer.request_maneuver("jump", lease)
         pmu["power_bits"] = 0
         faults = observer.latest["HmsSnapshot"]["data"]
         faults["faults"] = [{"code": "0xF0010005", "severity": 1}]
@@ -638,6 +887,33 @@ class ControlLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await self.observer.control_tick()
         self.assertEqual((self.publisher.words[-1] >> 59) & 1, 1)
         self.assertEqual(self.observer.control.pose_pending, "fold")
+
+    async def test_navigation_stand_button_checks_revision_and_reports_gate_refusal(self):
+        obs = self.observer
+        obs.navigation = obs.stereo = True
+        await obs.navigation_stand_command(obs.operator_revision - 1)
+        self.assertFalse(obs.ws.messages[-1]["confirmed"])
+        self.assertIn("撤销", obs.ws.messages[-1]["message"])
+        await obs.navigation_stand_command(obs.operator_revision)
+        self.assertFalse(obs.ws.messages[-1]["confirmed"])
+        self.assertIn("收纳锁定", obs.ws.messages[-1]["message"])
+        self.assertFalse(self.publisher.words)
+
+    async def test_navigation_stand_retains_lease_until_telemetry_changes(self):
+        obs = self.observer
+        lease = self.arm(active=False)
+        obs.stereo = obs.navigation = obs.navigation_unplugged = True
+        obs.control_owner = obs.stereo_drive_owner = "parent:navigation-stand"
+        obs.latest["Pmu"]["data"]["power_bits"] = 1
+        await obs.pose("stand", lease)
+        await obs.control_tick()
+        self.assertTrue(obs.control.armed)
+        self.assertEqual(obs.control.pose_pending, "stand")
+        self.assertEqual(self.publisher.words[-1] >> 59 & 1, 0)
+        obs.accept_sample("device/status/pmu/osd_status", encode("Pmu", {"soc": 50, "power_bits": 11}))
+        await obs.control_tick()
+        self.assertFalse(obs.control.armed)
+        self.assertFalse(obs.navigation_unplugged)
 
     async def test_pose_transmits_neutral_and_requires_neutral_again_after_completion(self):
         observer = self.observer
@@ -837,6 +1113,35 @@ class ControlLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CommandMultiplexingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_navigation_websocket_dispatches_map_request(self):
+        received = asyncio.Event()
+
+        class MapObserver(Observer):
+            async def navigation_map_command(self, request_id):
+                if request_id == 7:
+                    received.set()
+
+        class Socket(RecordingSocket):
+            async def prepare(self, request):
+                pass
+
+            async def close(self, **kwargs):
+                self.closed = True
+
+            def __aiter__(self):
+                async def messages():
+                    yield SimpleNamespace(type=WSMsgType.TEXT,
+                                          data=json.dumps({"type": "navigation_map_position", "request_id": 7}))
+                    await received.wait()
+                return messages()
+
+        app = {"state": {"observer": None}, "ip": "127.0.0.1", "fault_names": {},
+               "voice_connect": server.VoiceConnect()}
+        request = SimpleNamespace(app=app, query={"mode": "navigation"})
+        with patch.object(server, "Observer", MapObserver), patch.object(server.web, "WebSocketResponse", return_value=Socket()):
+            await asyncio.wait_for(server.socket_handler(request), 0.5)
+        self.assertTrue(received.is_set())
+
     async def test_waiting_for_manual_mode_does_not_block_binary_ack(self):
         received = asyncio.Event()
         granted = asyncio.Event()

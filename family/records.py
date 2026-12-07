@@ -6,7 +6,8 @@ import time
 import aiohttp
 
 from brain import vision_thumbnail
-from biometrics import embed, match, model_available
+from biometrics import embed, embed_faces, match, model_available
+_DEFAULT_EMBED = embed
 
 
 RECORD_ROOMS = ("客厅", "餐厅", "厨房", "卧室", "书房", "走廊", "玄关", "阳台", "卫生间", "其他室内", "不确定")
@@ -65,8 +66,10 @@ async def record_image(folder, files):
     if "clip.mp4" not in files:
         raise ValueError("没有可用的相册媒体")
     if not poster.is_file():
+        import shutil
+        ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
         process = await asyncio.create_subprocess_exec(
-            "/opt/homebrew/bin/ffmpeg", "-v", "error", "-ss", "0.5", "-i", str(folder / "clip.mp4"),
+            ffmpeg, "-v", "error", "-ss", "0.5", "-i", str(folder / "clip.mp4"),
             "-frames:v", "1", "-q:v", "2", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:
@@ -97,11 +100,14 @@ class FamilyRecords:
         if not templates:
             return
         try:
-            person = match(templates, await embed("face", image.read_bytes()), .68, .15)
+            raw = await asyncio.to_thread(image.read_bytes)
+            vectors = await embed_faces(raw) if embed is _DEFAULT_EMBED else [await embed("face", raw)]
         except (ValueError, OSError, TimeoutError, RuntimeError, KeyError):
             return
-        if person:
-            store.add_record_face(entry_id, person)
+        for vector in vectors:
+            person = match(templates, vector, .68, .15)
+            if person:
+                store.add_record_face(entry_id, person)
 
     def enqueue(self, mid, files, *, retry=False):
         if not hasattr(self.hub.brain, "complete"):  # Test doubles may only implement capture decisions.
@@ -130,7 +136,9 @@ class FamilyRecords:
         while self.pending:
             # Offline album work yields to live camera analysis and voice replies.
             if (self.hub.auto.active or self.hub.director_until > time.monotonic()
-                    or self.hub.question_lock.locked()):
+                    or self.hub.question_lock.locked()
+                    or getattr(self.hub, "voice_turn_active", lambda: False)()
+                    or getattr(self.hub.brain, "busy", False)):
                 await asyncio.sleep(1)
                 continue
             mid = next(iter(self.pending))

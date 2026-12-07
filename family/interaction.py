@@ -24,14 +24,20 @@ def voice_intent(text, *, name, hunt_intent, custom_skill):
     """Classify only. A partial transcript must never call an executor."""
     if re.fullmatch(r"(?:小贝[，, ]*)?(?:我是谁|你(?:知道|认得|认得出|认识)我是谁吗)|(?:who am i|do you (?:know who i am|recognize me))", text.strip(" 。.！？?!").casefold()):
         return "identity", None
+    # Common ASR homophone is only safe to recover for read-only status queries.
+    if re.fullmatch(r"(?:先)?(?:查看|看看|查查|查询)?家庭卫视的?(?:状态|进度)[。？?]?", text):
+        return "skill", ("guardian", "status")
     if item := stationary_search(text):
         return "locate_only", item
     if signature := verified_pose_steps(text, name):
         return "pose_plan", signature
-    if action := voice_action(text, name=name):
+    action = voice_action(text, name=name)
+    if action == "halt":
         return "action", action
     if pieces := parts(text):
         return "plan", pieces
+    if action:
+        return "action", action
     if command := workflow_command(text, name):
         return "skill", command
     if is_voice_filler(text):

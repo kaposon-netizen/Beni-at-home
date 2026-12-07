@@ -72,6 +72,13 @@ class WakeStandby:
         self.holds = 0
         self.revision = 0
         self.message = ""
+        self.wakeup = asyncio.Event()
+        self.reset_backoff = False
+
+    def wake_now(self, *, reset_backoff=True):
+        if reset_backoff:
+            self.reset_backoff = True
+        self.wakeup.set()
 
     @property
     def enabled(self):
@@ -131,9 +138,23 @@ class WakeStandby:
                 if epoch != self.revision:
                     continue
                 self.message = "常驻监听暂时异常，正在恢复。"
-            # Back off when the body audio endpoint is unavailable.
-            await asyncio.sleep(delay)
-            delay = min(120, delay * 2)
+            # Back off when the body audio endpoint is unavailable, but wake
+            # immediately when the console connects or the user re-arms standby.
+            self.wakeup.clear()
+            sleep_task = asyncio.create_task(asyncio.sleep(delay))
+            wake_task = asyncio.create_task(self.wakeup.wait())
+            try:
+                await asyncio.wait((sleep_task, wake_task), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiter in (sleep_task, wake_task):
+                    if not waiter.done():
+                        waiter.cancel()
+                await asyncio.gather(sleep_task, wake_task, return_exceptions=True)
+            if self.reset_backoff:
+                delay = 5
+                self.reset_backoff = False
+            else:
+                delay = min(15, delay * 2)
 
     @asynccontextmanager
     async def borrow(self):
@@ -152,6 +173,8 @@ class WakeStandby:
             yield
         finally:
             self.holds -= 1
+            if self.holds == 0 and not self.paused:
+                self.wake_now()
 
     async def pause(self):
         self.paused = True

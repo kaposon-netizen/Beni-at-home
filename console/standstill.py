@@ -53,7 +53,10 @@ class StandstillHistory:
         if len(rows)<8:
             return {'state':'unknown','reason':'等待连续的新鲜站立遥测'}
         peak = max(abs(row.speed_cm_s) for row in rows)
-        attitude = max(max(abs(row.roll_tenth_deg), abs(row.pitch_tenth_deg)) for row in rows)
+        roll = [row.roll_tenth_deg for row in rows]
+        pitch = [row.pitch_tenth_deg for row in rows]
+        roll_peak, pitch_peak = max(map(abs, roll)), max(map(abs, pitch))
+        attitude = max(roll_peak, pitch_peak)
         trip = rows[-1].trip_m - rows[0].trip_m
         displacement = [0.]
         positive = negative = 0.
@@ -73,17 +76,30 @@ class StandstillHistory:
         excursion = max(displacement) - min(displacement)
         metrics = {'window_s':round(rows[-1].time-rows[0].time,3), 'estimated_net_m':round(net,4),
                    'estimated_excursion_m':round(excursion,4),'trip_m':round(trip,4),'peak_speed_cm_s':peak,
-                   'peak_attitude_tenth_deg':attitude,'longest_direction_s':round(longest_s,3),
+                   'peak_attitude_tenth_deg':attitude, 'peak_roll_tenth_deg':roll_peak,
+                   'peak_pitch_tenth_deg':pitch_peak, 'roll_span_tenth_deg':max(roll)-min(roll),
+                   'pitch_span_tenth_deg':max(pitch)-min(pitch), 'longest_direction_s':round(longest_s,3),
                    'estimated_forward_m':round(positive,4),'estimated_reverse_m':round(negative,4)}
-        def result(state, reason):
-            return {'state':state, 'reason':reason, **metrics}
         net_long = 0.
         if history[-1].time-history[0].time >= DRIFT_WINDOW_S:
             net_long = abs(sum((a.speed_cm_s+b.speed_cm_s)*(b.time-a.time)/200
                                for a,b in zip(history,history[1:])))
             metrics['estimated_drift_m'] = round(net_long,4)
-        if peak > SPEED_LIMIT_CM_S or attitude > ATTITUDE_LIMIT_TENTH_DEG:
-            return result('unsafe','峰值速度或姿态超出原地平衡范围')
+        exceeded = []
+        if peak > SPEED_LIMIT_CM_S:
+            exceeded.append(f'底盘峰值速度 {peak:g} cm/s 超过 {SPEED_LIMIT_CM_S} cm/s')
+        for axis, value in (('横滚', roll_peak), ('俯仰', pitch_peak)):
+            if value > ATTITUDE_LIMIT_TENTH_DEG:
+                exceeded.append(f'机身{axis}角绝对值 {value/10:g}° 超过 {ATTITUDE_LIMIT_TENTH_DEG/10:g}°')
+        def result(state, reason):
+            # Translation and control eligibility answer different questions. A
+            # sustained body tilt can coexist with a stationary wheel axle.
+            return {'state':'unsafe' if exceeded else state,
+                    'reason':'，'.join(exceeded) if exceeded else reason,
+                    'translation_state':state, 'translation_reason':reason, **metrics}
+
+        if peak > SPEED_LIMIT_CM_S:
+            return result('unsafe','底盘速度超出原地平衡范围')
         if excursion > .036:
             return result('moving','速度积分显示机身往返幅度超限')
         if net_long > .028:

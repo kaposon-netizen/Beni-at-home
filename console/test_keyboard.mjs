@@ -139,13 +139,16 @@ test('circular drive combines diagonal axes and returns to neutral',()=>{
   assert.equal(h.sent.length,packetCount);
 });
 
-test('maneuver panel explains the power block even after manual unplugged confirmation',()=>{
+test('maneuver panel honors current manual unplugged confirmation',()=>{
   const h=harness();
   h.run('groups.Pmu.data.power_bits=1;manualUnplugged=true;renderControl();');
+  assert.equal(h.element('long_jump').disabled,true, 'a missing speed sample blocks the long jump');
+  h.run('groups.Robot.data.velocity=0;renderControl();');
   for(const action of ['jump','long_jump','flip_forward','flip_back','flip_left','flip_right']){
-    assert.equal(h.element(action).disabled,true);
+    assert.equal(h.element(action).disabled,false);
   }
-  assert.match(h.element('maneuver-status').textContent,/外部供电（未充电）/);
+  h.run('manualUnplugged=false;renderControl();');
+  assert.equal(h.element('jump').disabled,true);
   h.run('groups.Pmu.data.power_bits=0;groups.Robot.data.velocity=11;renderControl();');
   assert.equal(h.element('jump').disabled,false);
   assert.equal(h.element('long_jump').disabled,true);
@@ -155,4 +158,48 @@ test('maneuver panel explains the power block even after manual unplugged confir
   assert.match(h.element('maneuver-status').textContent,/低电量告警/);
   h.run('groups.HmsSnapshot.data.faults=[];ready=false;renderControl();');
   assert.match(h.element('maneuver-status').textContent,/请先连接/);
+});
+
+test('navigation stand is available without arming manual drive and sends only once',()=>{
+  const h=harness();
+  h.run("stereo={};controlArmed=false;manualUnplugged=true;groups.Pmu.data.power_bits=1;groups.Robot.data={robot_state:0,velocity:0};groups.Scheduler.data.is_locked=1;");
+  h.element('navigation-stereo').checked=true;
+  h.run('renderControl()');
+  assert.equal(h.element('control-arm').disabled,true);
+  assert.equal(h.element('stand').disabled,false);
+  h.element('stand').handlers.get('click')();
+  h.element('stand').handlers.get('click')();
+  assert.deepEqual(h.sent.map(m=>m.type),['navigation_stand']);
+  h.key('keydown','Space');
+  assert.equal(h.sent.at(-1).type,'control_halt');
+  assert.equal(h.element('drive-pad').disabled,true);
+  h.element('navigation-stereo').checked=false;
+  h.run('navigationStandPending=false;renderControl()');
+  assert.equal(h.element('stand').disabled,true);
+});
+
+
+test('desktop teaching is available after standing with live stereo',()=>{
+  const h=harness();
+  h.element('navigation-stereo').checked=true;
+  h.run("stereo={canPreview:true};previewEnabled=true;controlArmed=false;groups.Robot.data.robot_state=3;renderControl();");
+  assert.equal(h.element('control-arm').disabled,false);
+  assert.equal(h.element('fold').disabled,true);
+  h.element('control-arm').handlers.get('click')();
+  assert.equal(h.sent.at(-1).type,'control_arm');
+});
+
+test('stereo recording shortcut preserves the current remote lease and sends no motion',()=>{
+  const h=harness();
+  h.element('navigation-stereo').checked=true;
+  h.run('stereo={canPreview:true};');
+  let toggles=0;
+  const record=h.element('stereo-record');
+  record.disabled=false;
+  record.click=()=>{toggles++;};
+  h.key('keydown','KeyT');
+  h.key('keydown','KeyT',{repeat:true});
+  assert.equal(toggles,1);
+  assert.equal(h.run('controlArmed'),true);
+  assert.equal(h.sent.length,0);
 });

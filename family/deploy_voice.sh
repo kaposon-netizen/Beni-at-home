@@ -76,8 +76,8 @@ if [ "${1:-}" = "--wake" ] || [ "${1:-}" = "--vad" ]; then
     if [ ! -x "$runtime/bin/python" ]; then
         uv venv --python 3.12 "$runtime"
     fi
-    if ! "$runtime/bin/python" -c 'import av, numpy, sherpa_onnx' 2>/dev/null; then
-        uv pip install --python "$runtime/bin/python" 'sherpa-onnx==2.0.3' 'av>=13' numpy
+    if ! "$runtime/bin/python" -c 'import av, cv2, numpy, sherpa_onnx' 2>/dev/null; then
+        uv pip install --python "$runtime/bin/python" 'sherpa-onnx==2.0.3' 'av>=13' 'opencv-python-headless>=4.9' numpy
     fi
     vad="$data_dir/silero_vad.onnx"
     vad_digest=9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6

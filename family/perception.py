@@ -25,9 +25,9 @@ class PeopleDetector:
         self.lock=asyncio.Lock()
         self.worker_args=worker_args
 
-    async def request(self, *images):
-        if self.lock.locked():
-            return None  # Drop work; never queue old frames behind slow inference.
+    async def request(self, *images, wait=False):
+        if self.lock.locked() and not wait:
+            return None  # Drop background work; explicit user commands may wait.
         async with self.lock:
             if not self.process or self.process.returncode is not None:
                 self.process=await asyncio.create_subprocess_exec(str(ROOT/'bin/people'), *self.worker_args,
@@ -46,8 +46,8 @@ class PeopleDetector:
                 await self.close()
                 raise
 
-    async def detect(self,jpeg,captured_at):
-        value = await self.request(jpeg)
+    async def detect(self, jpeg, captured_at, *, wait=False):
+        value = await self.request(jpeg, wait=wait)
         if value is None:
             return None
         if not isinstance(value.get('boxes'),list) or not isinstance(value.get('faces'),list):

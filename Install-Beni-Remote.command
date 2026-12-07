@@ -24,9 +24,7 @@ fi
 apk_dir="$HOME/Library/Application Support/Beni@home/Remote"
 mkdir -p "$apk_dir"
 export BENI_REMOTE_KEYSTORE="$apk_dir/remote-signing.keystore"
-if [[ ! -e "$BENI_REMOTE_KEYSTORE" && -f family/xfj/development.keystore ]]; then
-  cp -p family/xfj/development.keystore "$BENI_REMOTE_KEYSTORE"
-fi
+export BENI_REMOTE_KEYSTORE_PASS_FILE="$apk_dir/remote-signing.pass"
 /bin/sh family/xfj/build.sh
 cp family/xfj/build/beni-remote.apk "$apk_dir/Beni-Remote.apk"
 print "Beni Remote APK: $apk_dir/Beni-Remote.apk"

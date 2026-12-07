@@ -35,7 +35,7 @@ class PrivateConfigTests(unittest.IsolatedAsyncioTestCase):
                 bad = await client.post(url, json={**sdk, "pair_id":"not valid"})
                 self.assertEqual(bad.status, 400)
                 self.assertEqual(before, path.read_bytes())
-                self.assertEqual((await client.get("/凭据json.md")).status, 404)
+                self.assertEqual((await client.get("/config.json")).status, 404)
                 self.assertEqual(await (await client.post(url, json={"clear":True})).json(), {"configured":False})
                 saved = json.loads(path.read_text())
                 self.assertEqual(saved["models"], {"api_key":"synthetic-cloud-token"})

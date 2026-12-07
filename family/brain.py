@@ -1,6 +1,8 @@
 """Local household perception and conversation using Ollama."""
+from local_gguf import CHAT, REVIEW, PROJECTOR, LocalWorker
 from private_config import conversation_language
 import asyncio
+from contextlib import aclosing
 import base64
 import json
 import math
@@ -12,9 +14,10 @@ import aiohttp
 from memory_rules import factual_recall, pending_todo_reply
 from household import ITEM_FIELDS, ROOM_FIELDS
 from photographer import CAPTURE_FILES
-from scene import ACTIVITIES, ACTIVITY_FIELDS, ACTIVITY_SCHEMA, GRID, SCENE_MODEL, SCENE_SCHEMA, checked_activity, checked_scene, image_signal
+from scene import ACTIVITIES, ACTIVITY_FIELDS, ACTIVITY_SCHEMA, GRID, SCENE_SCHEMA, checked_activity, checked_scene, image_signal
 
 from persona import SPOKEN_STYLE, SYSTEM, VOICE_SYSTEM, audience_style
+from directed_speech import UNADDRESSED_SYSTEM_HINT
 from voice_reply import LOCAL_CONTEXT
 
 VISION = (
@@ -51,16 +54,18 @@ VISION_SCHEMA = {'type': 'object', 'properties': VISION_FIELDS,
 
 VISION_LONG_EDGE = 480
 SCENE_GRID = (80, 60)
-KEEPSAKE_MODEL = 'qwen3.5:4b'
+KEEPSAKE_MODEL = REVIEW
 
 
 def language_model():
-    return "gemma4:e2b" if conversation_language() == "en" else KEEPSAKE_MODEL
+    return REVIEW
 
 
 async def _vision_ffmpeg(jpeg, *output):
+    import shutil
+    ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
     process = await asyncio.create_subprocess_exec(
-        "/opt/homebrew/bin/ffmpeg", "-v", "error", "-threads", "1", "-f", "mjpeg", "-i", "pipe:0",
+        ffmpeg, "-v", "error", "-threads", "1", "-f", "mjpeg", "-i", "pipe:0",
         *output, "pipe:1",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
@@ -85,6 +90,24 @@ async def vision_thumbnail(jpeg, max_edge):
     resize = f"scale=w='{width_limit}':h='{height_limit}':force_original_aspect_ratio=decrease"
     return await _vision_ffmpeg(jpeg, "-vf", resize, "-frames:v", "1", "-q:v", "4",
                                "-f", "image2pipe", "-c:v", "mjpeg")
+
+def photo_vote_thumbnail(jpeg):
+    import cv2
+    import numpy as np
+
+    image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError("选片图像无效")
+    height, width = image.shape[:2]
+    scale = 128 / max(height, width)
+    if scale >= 1:
+        return jpeg
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    small = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+    ok, encoded = cv2.imencode(".jpg", small)
+    if not ok:
+        raise ValueError("选片缩略图生成失败")
+    return encoded.tobytes()
 
 
 async def scene_signal(jpeg):
@@ -167,12 +190,18 @@ class Brain:
         if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost") or parsed.username or parsed.password:
             raise ValueError("家庭模型只允许本机 Ollama 地址")
         self.url = url.rstrip("/")
+        self.worker = LocalWorker()
         self.local_default = model
         self.visual_default = vision_model
         self.local_override = None
         self.lock = asyncio.Lock()  # Bound model concurrency on the 24 GB Mac.
         self.persona_system = lambda prompt: prompt
         self.vision_override = None
+        self.unaddressed_voice_turn = False
+
+    @property
+    def busy(self):
+        return self.lock.locked() or self.worker.lock.locked()
 
     @property
     def model(self):
@@ -184,7 +213,7 @@ class Brain:
 
     @property
     def vision_model(self):
-        return self.vision_override or self.visual_default or language_model()
+        return self.vision_override or self.visual_default or self.model
 
     @vision_model.setter
     def vision_model(self, value):
@@ -192,7 +221,7 @@ class Brain:
 
     @property
     def scene_model(self):
-        return self.vision_override or SCENE_MODEL
+        return self.vision_model
 
     @property
     def keepsake_model(self):
@@ -224,9 +253,17 @@ class Brain:
     async def installed_models(self, *, include_vision=False):
         timeout = aiohttp.ClientTimeout(total=2)
         async with aiohttp.ClientSession(trust_env=False, timeout=timeout) as client:
-            names = await self.local_inventory(client, self.url)
+            native = ([{"name": REVIEW, "vision": True}] if self.worker.installed(REVIEW)
+                      and (self.worker.root / PROJECTOR).is_file() else [])
+            try:
+                names = await self.local_inventory(client, self.url)
+            except (aiohttp.ClientError, TimeoutError, OSError):
+                if not native:
+                    raise
+                names = []
+            names = [name for name in names if name != REVIEW]
             if not include_vision:
-                return [{"name": name} for name in names]
+                return [{"name": name} for name in names] + [{"name": item["name"]} for item in native]
             capacity = asyncio.Semaphore(8)
 
             async def inspect(name):
@@ -243,9 +280,12 @@ class Brain:
                         pass
                 return {"name": name, "vision": vision}
 
-            return await asyncio.gather(*(inspect(name) for name in names))
+            return list(await asyncio.gather(*(inspect(name) for name in names))) + native
 
     async def complete(self, messages, *, structured=False, model=None):
+        if (model or self.model) in (CHAT, REVIEW):
+            content = "".join([part async for part in self.worker.stream(model or self.model, messages, 350, structured)])
+            return json.loads(content) if structured else content.strip()
         body = {"model": model or self.model, "messages": messages, "stream": False, "think": False,
                 "keep_alive": "5m", "options": {"num_ctx": 8192, "num_predict": 350, "temperature": .25}}
         if structured:
@@ -286,9 +326,14 @@ class Brain:
 
     async def chat(self, child, memories, todos, history, text):
         direct = pending_todo_reply(text, todos) or factual_recall(text, memories)
-        return direct or await self.complete(self.chat_messages(child, memories, todos, history, text))
+        if direct:
+            return direct
+        messages = self.chat_messages(child, memories, todos, history, text)
+        if self.unaddressed_voice_turn:
+            messages[0]["content"] += UNADDRESSED_SYSTEM_HINT
+        return await self.complete(messages)
 
-    async def voice_stream(self, child, memories, todos, history, text, *, model=None):
+    async def voice_stream(self, child, memories, todos, history, text, *, model=None, timings=None):
         # The local clock skill handles explicit time questions.
         messages = self.chat_messages(child, memories, todos, history, text, include_local_time=False, history_limit=12)
         if child == {"name": "家人"} and not memories and not todos and not LOCAL_CONTEXT.search(text):
@@ -296,6 +341,31 @@ class Brain:
             del messages[1]
         else:
             messages[0]["content"] += (SPOKEN_STYLE.replace("普通话", "英语") if conversation_language() == "en" else SPOKEN_STYLE)
+        if self.unaddressed_voice_turn:
+            messages[0]["content"] += UNADDRESSED_SYSTEM_HINT
+        if (model or self.model) in (CHAT, REVIEW):
+            # TTS consumes one clause at playback speed. Drain the bounded model
+            # response independently so this turn releases the single shared slot.
+            token_limit = 120
+            parts = asyncio.Queue()
+
+            async def collect():
+                try:
+                    async with aclosing(self.worker.stream(model or self.model, messages, token_limit, timings=timings)) as stream:
+                        async for part in stream:
+                            parts.put_nowait(part)
+                finally:
+                    parts.put_nowait(None)
+
+            collector = asyncio.create_task(collect())
+            try:
+                while (part := await parts.get()) is not None:
+                    yield part
+                await collector
+            finally:
+                collector.cancel()
+                await asyncio.gather(collector, return_exceptions=True)
+            return
         body = {"model": model or self.model, "messages": messages, "stream": True, "think": False,
                 "keep_alive": "5m", "options": {"num_ctx": 8192, "num_predict": 120, "temperature": .25}}
         async with asyncio.timeout(20), self.lock:
@@ -312,6 +382,38 @@ class Brain:
                         if value.get("done") is True:
                             return
                     raise RuntimeError("本机模型流提前中断")
+
+    async def release_local_model(self):
+        if self.lock.locked() or self.worker.lock.locked():
+            raise ValueError("模型正在处理请求，请稍后再切换")
+        if self.model in (CHAT, REVIEW):
+            await self.worker.close()
+            return
+        async with aiohttp.ClientSession(trust_env=False, timeout=aiohttp.ClientTimeout(total=5)) as client:
+            async with client.get(self.url + "/api/ps", allow_redirects=False) as response:
+                response.raise_for_status()
+                loaded = {item["name"] for item in (await response.json()).get("models", [])}
+            if self.model_in_inventory(self.model, loaded):
+                async with client.post(self.url + "/api/generate", allow_redirects=False,
+                                       json={"model": self.model, "keep_alive": 0}) as response:
+                    response.raise_for_status()
+
+    async def photo_vote(self, jpeg, *, showcase=False):
+        """One visual yes/no vote. Never start or wait for a model for a live shutter."""
+        if self.vision_model != REVIEW or not self.worker.warm(REVIEW) or self.worker.lock.locked():
+            raise ValueError("Qwen4 暂无空闲热实例")
+        thumb = await asyncio.to_thread(photo_vote_thumbnail, jpeg)
+        question = ("Is someone deliberately showing a visible object to the viewer? "
+                    "1 = presenting it. 0 = building it, using it, or nothing shown. Answer 1 or 0."
+                    if showcase else "Classify the photo. 1 = a clear, well-framed photo of a person "
+                    "worth keeping in a family album. 0 = otherwise. Answer 1 or 0.")
+        msg = {"role": "user", "content": question,
+               "images": [base64.b64encode(thumb).decode("ascii")]}
+        async with aclosing(self.worker.stream(REVIEW, [msg], 1, warm_only=True)) as tokens:
+            vote = (await anext(tokens, "")).strip()
+        if vote not in ("1", "0"):
+            raise ValueError("无有效选片标签")
+        return vote == "1"
 
     async def vision(self, jpeg, *, max_edge=VISION_LONG_EDGE):
         started = time.monotonic()

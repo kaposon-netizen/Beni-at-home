@@ -3,11 +3,13 @@ from dataclasses import dataclass
 import json
 import re
 
+from companion import companion_request
 from scene import live_scene_scope
-from voice_actions import voice_action
+from voice_actions import split_consecutive_phrases, unclear_motion, voice_action
+from workflows import workflow_command
 
-JOIN = re.compile(r"(?:然后再?|之后再|接着|随后|顺便(?:也)?|顺带|另外(?:也)?|同时(?:也)?|还有(?:就是)?|还想(?:请你)?|也帮我|再帮我|再给我|[，,。；;]\s*再|改成)")
-TOPIC = re.compile(r"天[气氣]|冷不冷|带伞|下雨|新闻|要闻|巡[检逻]|看家|日志|摄影|抓拍|拍照|手[里上]|举着?|镜头|找|[丢落]哪|在哪|几点|时间|起[身来]|蹦|舞|左手|右手|玩具|东西|物品|蹲|躺|前进|后退|走|转|跳|空翻|急停|跟着|过来|收纳")
+JOIN = re.compile(r"(?:最后(?=请|再|向|往|看|查|蹲|站|停|播|告诉|收|跳)|(?<=进度)再(?=查|看|告诉)|(?<=状态)再(?=查|看|告诉)|然后再?|之后再|接着|随后|顺便(?:也)?|顺带|另外(?:也)?|同时(?:也)?|还有(?:就是)?|还想(?:请你)?|也帮我|再帮我|再给我|[，,。；;]\s*再|改成)")
+TOPIC = re.compile(r"天[气氣]|冷不冷|带伞|下雨|新闻|要闻|巡[检逻]|看家|日志|摄影|抓拍|拍照|手[里上]|面前|跟斗|跟头|举着?|镜头|找|[丢落]哪|在哪|几点|时间|起[身来]|蹦|舞|左手|右手|玩具|东西|物品|蹲|躺|前进|后退|走|转|跳|空翻|急停|跟着|过来|收纳")
 NONCOMMAND = re.compile(r"如果|假如|要是|假设|举例|转述|翻译|故事|这句话|[「『“\"」』”]|等我.{0,12}再")
 REVISION = re.compile(r"不对|说反了|说错了|我改主意|改成|先别|别再|不要|不是|不用|别往")
 IMPLICIT = re.compile(r"也(?:想听|找一下|查一下)|先[^，。]{1,12}后(?:新闻|天气|查询|播报)|天气和新闻|新闻和天气")
@@ -20,6 +22,7 @@ COMMANDS = {
     "visual_front":"前面是什么", "news":"今天有什么新闻", "clock":"现在几点",
     "chat":"聊天", "clarify":"需要澄清",
 }
+COMMANDS["guardian.help"] = "家庭巡检怎么用"
 for mode, noun in (("guardian","家庭卫士"), ("autophoto","自动摄影"), ("journal","家庭日志")):
     for op, template in (("start","开启{}"), ("stop","结束{}"), ("status","查看{}的状态")):
         COMMANDS[mode+"."+op] = template.format(noun)
@@ -46,8 +49,16 @@ class Step:
     value: object
 
 
+def _direct_clause(text):
+    clause = text.strip().removeprefix("先")
+    if not clause:
+        return False
+    return bool(voice_action(clause) is not None or unclear_motion(clause) is not None
+                or workflow_command(clause) is not None or companion_request(clause) is not None)
+
+
 def parts(text):
-    if len(text) > 1000 or not TOPIC.search(text) or NONCOMMAND.search(text):
+    if len(text) > 1000 or (not TOPIC.search(text) and not split_consecutive_phrases(text)) or NONCOMMAND.search(text):
         return None
     # “A，然后 B，改成 C” retains A and replaces B. Quotes and hypothetical
     # utterances have already been excluded above.
@@ -69,9 +80,21 @@ def parts(text):
         pieces = re.split(r"(?<!别)(?<!不)再(?=向|往|走|转|跳|查|看|问|播|说|告诉|停|打开|关|蹲|跟|退)", text)
     if len(pieces) == 1:
         questions = [q for q in re.split(r"[？?；;]+", text.rstrip("？?。！!")) if q.strip()]
-        if len(questions) < 2 or not all(TOPIC.search(q) for q in questions):
-            return [text] if IMPLICIT.search(text) else None
-        pieces = questions
+        if len(questions) >= 2 and all(TOPIC.search(q) for q in questions):
+            pieces = questions
+        elif IMPLICIT.search(text):
+            split = re.split(r"也(?=想听|找一下|查一下)|(?<=天气)和(?=新闻)|(?<=新闻)和(?=天气)|(?<=天气)后(?=新闻)", text, maxsplit=1)
+            return split if all(split) else [text]
+        elif not REVISION.search(text) and voice_action(text) is None:
+            delimited = [q.strip() for q in re.split(r"[，,。]+|\s+", text.strip(" ，,。；;？?！!")) if q.strip()]
+            if 2 <= len(delimited) <= 4 and all(_direct_clause(q) for q in delimited):
+                pieces = delimited
+            elif consecutive := split_consecutive_phrases(text):
+                return consecutive
+            else:
+                return None
+        else:
+            return None
     clean = [s.strip(" ，,。；;？?！!") for s in pieces]
     clean = [s for s in clean if s not in ("我", "最后我", "然后我", "我也", "")]
     return clean if len(clean) > 1 else None
@@ -115,9 +138,16 @@ def step(text, command, classify):
     return Step(text, command, route, value)
 
 
+SINGLE_TASK_TOPIC = re.compile(
+    r"天[气氣]|冷不冷|带伞|(?:会|要)下雨|新闻|要闻|巡[检逻]|看家|日志|摄影|抓拍|拍照|"
+    r"手[里上]|面前|跟斗|跟头|举着?|镜头|[丢落]哪|(?:我的|家里|上次).{0,10}在哪|几点|空翻|急停|跟着|收纳|"
+    r"(?:帮我|请你|麻烦你|给我).{0,8}(?:找(?![到]?[他她你我它])|站|蹲|躺|跳|转|走|巡[检逻]|看家)"
+)
+
+
 def household_request(text):
-    return (15 <= len(text) <= 300 and TOPIC.search(text) and not NONCOMMAND.search(text)
-            and not REVISION.search(text) and re.search(r"能不能|能帮|麻烦|帮我|替我|你帮|我想知道|你看看|你记得", text))
+    return (3 <= len(text) <= 300 and SINGLE_TASK_TOPIC.search(text) and not NONCOMMAND.search(text)
+            and not re.search(r"反义词|什么意思|怎么写|不要|别再|不用|不能|是不是说|刚才.{0,24}(?:说|了$)|你问的是", text))
 
 
 def weather_location_valid(s, configured_city=""):
@@ -167,7 +197,11 @@ def locally_certain(s):
     return True
 
 
-async def resolve(text, pieces, classify, complete):
+def local_clarification(s):
+    return s.route == "fixed" and isinstance(s.value, str) and bool(s.value)
+
+
+async def resolve(text, pieces, classify, complete=None, *, review_clause=None):
     """Return the full candidate sequence before the caller considers effects."""
     if len(pieces) > 6:
         return []
@@ -180,21 +214,31 @@ async def resolve(text, pieces, classify, complete):
         candidate = step(source, replacement, classify)
         if locally_certain(candidate):
             return [candidate]
-    if not revision and all(locally_certain(s) for s in steps):
+    if not revision and all(locally_certain(s) or local_clarification(s) for s in steps):
         return steps
     implicit = len(pieces) == 1 and pieces[0] == text and IMPLICIT.search(text)
-    effective = "，".join(pieces) if "改成" in text else text
-    payload = json.dumps({"原话": effective, "整句多项": bool(implicit), "分句": pieces}, ensure_ascii=False)
-    raw = await complete(payload)
-    rows = raw.get("steps") if isinstance(raw, dict) else None
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 6:
-        return []
-    if implicit:
-        steps = steps * len(rows)
-    elif len(rows) != len(pieces):
-        return []
+    if review_clause is not None:
+        # Never let a prediction reorder, invent, or silently drop a clause.
+        if implicit or not steps:
+            return []
+        rows = [None if not revision and (locally_certain(s) or local_clarification(s)) else await review_clause(s.source)
+                for s in steps]
+    else:
+        effective = "，".join(pieces) if "改成" in text else text
+        payload = json.dumps({"原话": effective, "整句多项": bool(implicit), "分句": pieces}, ensure_ascii=False)
+        raw = await complete(payload)
+        rows = raw.get("steps") if isinstance(raw, dict) else None
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 6:
+            return []
+        if implicit:
+            steps = steps * len(rows)
+        elif len(rows) != len(pieces):
+            return []
     resolved = []
     for original, row in zip(steps, rows):
+        if review_clause is not None and row is None and (locally_certain(original) or local_clarification(original)) and not revision:
+            resolved.append(original)
+            continue
         if not isinstance(row, dict):
             return []
         label, subject = row.get("intent"), row.get("subject")

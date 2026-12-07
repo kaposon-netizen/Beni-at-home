@@ -76,6 +76,8 @@ class Store:
         return [dict(r) for r in self.db.execute("SELECT * FROM children ORDER BY age DESC")]
 
     def child(self, child_id):
+        if not isinstance(child_id, str) or not child_id:
+            raise ValueError("请选择说话的孩子；不能从画面推断身份")
         row = self.db.execute("SELECT * FROM children WHERE id=?", (child_id,)).fetchone()
         if not row:
             raise ValueError("请选择说话的孩子；不能从画面推断身份")
@@ -88,8 +90,8 @@ class Store:
         if existing:
             return existing["id"]
         member = "adult-" + uuid.uuid4().hex
-        self.db.execute("INSERT INTO children VALUES(?,?,0)", (member, name.strip()))
-        self.db.commit()
+        with self.db:
+            self.db.execute("INSERT INTO children VALUES(?,?,0)", (member, name.strip()))
         return member
 
     def identity_templates(self, kind):
@@ -120,12 +122,24 @@ class Store:
             if kind in (None, "face"):
                 self.db.execute("DELETE FROM record_members WHERE child_id=? AND source='face'", (child_id,))
 
+    def delete_adult(self, child_id):
+        member = self.child(child_id)
+        if member["age"] != 0:
+            raise ValueError("仅支持移除手动添加的成人成员")
+        with self.db:
+            for table in ("identity_samples", "member_profiles", "memories", "todos", "turns", "record_members"):
+                self.db.execute(f"DELETE FROM {table} WHERE child_id=?", (child_id,))
+            self.db.execute("DELETE FROM item_sightings WHERE item_id IN (SELECT id FROM household_items WHERE owner=?)",
+                            (child_id,))
+            self.db.execute("DELETE FROM household_items WHERE owner=?", (child_id,))
+            self.db.execute("DELETE FROM children WHERE id=? AND age=0", (child_id,))
+
     def rename(self, child_id, name):
         self.child(child_id)
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 20:
             raise ValueError("称呼请使用 1–20 个字")
-        self.db.execute("UPDATE children SET name=? WHERE id=?", (name.strip(), child_id))
-        self.db.commit()
+        with self.db:
+            self.db.execute("UPDATE children SET name=? WHERE id=?", (name.strip(), child_id))
 
     def memories(self, child_id, *, confirmed_only=False):
         if child_id != FAMILY_MEMORY:
@@ -150,10 +164,10 @@ class Store:
         if previous:
             return previous["id"]
         mid = uuid.uuid4().hex
-        self.db.execute("INSERT INTO memories VALUES(?,?,?,?,?,?,?,?,0)",
-                        (mid, child_id, kind, text.strip(), source, evidence[:1000],
-                         int(confirmed), time.time()))
-        self.db.commit()
+        with self.db:
+            self.db.execute("INSERT INTO memories VALUES(?,?,?,?,?,?,?,?,0)",
+                            (mid, child_id, kind, text.strip(), source, evidence[:1000],
+                             int(confirmed), time.time()))
         return mid
 
     def validate_memory_kind(self, owner, kind):
@@ -184,6 +198,8 @@ class Store:
         return profile
 
     def edit_memory(self, child_id, mid, kind, text):
+        if not isinstance(child_id, str) or not isinstance(mid, str):
+            raise ValueError("记忆参数无效")
         self.validate_memory_kind(child_id, kind)
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 400:
             raise ValueError("记忆长度应为 1–400 个字")
@@ -194,6 +210,8 @@ class Store:
                 raise ValueError("该成员没有这条记忆")
 
     def memory_action(self, child_id, mid, action):
+        if not isinstance(child_id, str) or not isinstance(mid, str):
+            raise ValueError("记忆参数无效")
         if child_id != FAMILY_MEMORY:
             self.child(child_id)
         if action == "confirm":
@@ -202,9 +220,9 @@ class Store:
             sql = "UPDATE memories SET deleted=1 WHERE child_id=? AND id=?"
         else:
             raise ValueError("不支持的记忆操作")
-        if not self.db.execute(sql, (child_id, mid)).rowcount:
-            raise ValueError("该孩子没有这条记忆")
-        self.db.commit()
+        with self.db:
+            if not self.db.execute(sql, (child_id, mid)).rowcount:
+                raise ValueError("该孩子没有这条记忆")
 
     def history(self, child_id):
         self.child(child_id)
@@ -214,11 +232,11 @@ class Store:
 
     def add_turn(self, child_id, role, text):
         self.child(child_id)
-        if role not in ("user", "assistant"):
+        if role not in ("user", "assistant") or not isinstance(text, str):
             raise ValueError("未知说话角色")
-        self.db.execute("INSERT INTO turns(child_id,role,text,created) VALUES(?,?,?,?)",
-                        (child_id, role, text[:1500], time.time()))
-        self.db.commit()
+        with self.db:
+            self.db.execute("INSERT INTO turns(child_id,role,text,created) VALUES(?,?,?,?)",
+                            (child_id, role, text[:1500], time.time()))
 
     def todos(self, child_id):
         self.child(child_id)
@@ -229,20 +247,26 @@ class Store:
         self.child(child_id)
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 200:
             raise ValueError("待办事项长度应为 1–200 个字")
+        if due is None:
+            due = ""
+        if not isinstance(due, str):
+            raise ValueError("待办时间格式无效")
         if due:
             parsed = datetime.fromisoformat(due)
             if parsed.tzinfo is None:
                 raise ValueError("待办时间必须带时区")
         tid = uuid.uuid4().hex
-        self.db.execute("INSERT INTO todos VALUES(?,?,?,?,0)", (tid, child_id, text.strip(), due))
-        self.db.commit()
+        with self.db:
+            self.db.execute("INSERT INTO todos VALUES(?,?,?,?,0)", (tid, child_id, text.strip(), due))
         return tid
 
     def complete_todo(self, child_id, tid):
         self.child(child_id)
-        if not self.db.execute("UPDATE todos SET done=1 WHERE child_id=? AND id=?", (child_id, tid)).rowcount:
-            raise ValueError("该孩子没有这条待办")
-        self.db.commit()
+        if not isinstance(tid, str) or not tid:
+            raise ValueError("待办编号无效")
+        with self.db:
+            if not self.db.execute("UPDATE todos SET done=1 WHERE child_id=? AND id=?", (child_id, tid)).rowcount:
+                raise ValueError("该孩子没有这条待办")
 
     def add_moment(self, mid, title, reason, files, *, captured_at=None):
         stamp = time.time() if captured_at is None else captured_at

@@ -46,8 +46,10 @@ def clip_window(stamp, frames):
 
 
 async def run_media(executable, *args):
+    import shutil
+    binary = shutil.which(executable) or ("/opt/homebrew/bin/" + executable)
     process = await asyncio.create_subprocess_exec(
-        "/opt/homebrew/bin/" + executable, *map(str, args),
+        binary, *map(str, args),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
         async with asyncio.timeout(15):
@@ -346,7 +348,8 @@ class FamilyJournal:
                 continue
             if (not self.review_enabled(now) or now < self.next_review or not self.frames or now - self.frames[-1][0] > .8
                     or self.hub.auto.scene_task or self.hub.auto.context_task or self.hub.scene_query_active
-                    or not hasattr(self.hub.brain, "lock") or self.hub.brain.lock.locked()):
+                    or getattr(self.hub, "voice_turn_active", lambda: False)()
+                    or not hasattr(self.hub.brain, "lock") or getattr(self.hub.brain, "busy", self.hub.brain.lock.locked())):
                 continue
             frame = self.frames[-1]
             if frame[0] - self.frames[0][0] < CLIP_SECONDS - .15:

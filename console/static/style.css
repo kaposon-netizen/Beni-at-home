@@ -120,6 +120,7 @@ kbd { color: inherit; font: 600 .66rem ui-monospace, SFMono-Regular, monospace; 
 .video-section > .section-head { padding: 8px 13px; min-height: 53px; }
 .preview-controls .button { min-height: 36px; }
 .preview-controls { justify-content: flex-end; }
+.preview-option { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: .73rem; }
 .preview-controls > span { text-align: end; }
 #preview[data-active="true"] { border-color: var(--brand-line); color: var(--accent-ink); background: var(--brand-wash); }
 #preview[data-active="true"]:hover:not(:disabled) { background: #f5dcd6; }
@@ -794,4 +795,23 @@ body:has(#console-view[hidden]) :is(.capability-status, #home-task) { display: n
   #console-view .maneuver-buttons { grid-template-columns: repeat(6, minmax(0,1fr)); }
   #console-view .maneuver-buttons .button { font-size: .74rem; }
   #console-view .turn-setting select { min-height: 30px; }
+}
+
+#home-map {
+  grid-column: 1 / -1;
+  padding: 1rem;
+}
+
+#home-map summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+#home-map-canvas {
+  display: block;
+  width: min(100%, 720px);
+  height: auto;
+  border: 1px solid #ddd8d1;
+  border-radius: .5rem;
+  background: #faf8f4;
 }

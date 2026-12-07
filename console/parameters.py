@@ -21,8 +21,12 @@ BACKUP_NAME=re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.json")
 
 
 def idle_guard(observer, *, confirmed_unplugged=False):
-    if observer.closing or observer.control.armed or observer.arm_busy:
+    control_lock = getattr(observer, "control_lock", None)
+    if (observer.closing or observer.control.armed or observer.arm_busy
+            or (control_lock is not None and control_lock.locked())):
         raise ValueError('请先停用遥控，等待机器人静止后再设置参数')
+    if getattr(getattr(observer, "spotlight", None), "owner", None):
+        raise ValueError('请先结束云台跟拍再设置参数')
     if reason:=observer.gate():raise ValueError(reason)
     robot=observer.latest.get('Robot',{}).get('data',{})
     power=observer.latest.get('Pmu',{}).get('data',{})
@@ -90,7 +94,7 @@ async def prepare_limits(observer,directory,*,confirmed_unplugged=False):
     if getattr(observer,'parameter_busy',False):raise ValueError('另一参数设置正在进行')
     initial_bits=idle_guard(observer,confirmed_unplugged=confirmed_unplugged)
     observer.parameter_busy=True
-    record={'started_at':time.time(),'original':{},'updates':[],'verified':False,
+    record={'started_at':time.time(),'operation':'prepare','original':{},'updates':[],'verified':False,
             'physical_unplugged_confirmed':confirmed_unplugged,'initial_power_bits':initial_bits}
     path=None
     try:
@@ -138,7 +142,8 @@ def read_restore_backup(directory, name):
         record=json.loads(path.read_text())
     except (OSError,UnicodeError,json.JSONDecodeError) as error:
         raise ValueError('无法读取低速标定备份') from error
-    if not isinstance(record,dict) or record.get('verified') is not True:
+    if (not isinstance(record,dict)
+            or (record.get('verified') is not True and record.get('operation') != 'prepare')):
         raise ValueError('备份需要经过设备回执和读回核验')
     original=record.get('original')
     if (not isinstance(original,dict) or set(original)!={str(pid) for pid in PARAMETERS}
@@ -146,8 +151,20 @@ def read_restore_backup(directory, name):
             or not (0<original['1']<=8 and 30<=original['2']<=250 and original['3'] in (1,2,3))):
         raise ValueError('备份中的原始运动参数缺失或超出范围')
     preset={'1':min(original['1'],.08),'2':30.,'3':1.}
+    if record.get('targets') != preset:
+        raise ValueError('备份缺少一致的低速标定目标')
+    if record.get('verified') is not True:
+        updates = record.get('updates')
+        expected = [pid for pid in MOTION_PARAMETERS
+                    if not math.isclose(original[str(pid)], preset[str(pid)], abs_tol=1e-5)]
+        if (not isinstance(updates, list) or not 0 < len(updates) <= len(expected)
+                or any(not isinstance(update, dict) or update.get('param_id') != pid
+                       or update.get('target') != preset[str(pid)]
+                       for update, pid in zip(updates, expected))):
+            raise ValueError('未完成的备份缺少一致的参数写入记录')
+        return original, {str(pid): preset[str(pid)] for pid in expected[:len(updates)]}
     actual=record.get('actual')
-    if (record.get('targets')!=preset or not isinstance(actual,dict)
+    if (not isinstance(actual,dict)
             or any(type(actual.get(key)) not in (int,float) or not math.isclose(actual[key],value,abs_tol=1e-5)
                    for key,value in (original|preset).items())):
         raise ValueError('备份缺少一致的原始读数和低速标定结果')
@@ -155,7 +172,10 @@ def read_restore_backup(directory, name):
 
 
 def restore_guard(observer):
-    bits=idle_guard(observer)
+    power = observer.latest.get('Pmu', {}).get('data', {})
+    confirmed_unplugged = (type(power.get('power_bits')) is int and power['power_bits'] == 1
+                           and observer.manual_unplugged_allowed())
+    bits=idle_guard(observer, confirmed_unplugged=confirmed_unplugged)
     robot=observer.latest['Robot']['data']
     scheduler=observer.latest['Scheduler']['data']
     if (robot['robot_state']!=0 or scheduler.get('is_locked')!=1 or observer.preview
@@ -176,7 +196,8 @@ async def restore_limits(observer,directory,backup_name,*,confirmed=False):
     path=None
     record={'started_at':time.time(),'operation':'restore','restore_from':backup_name,
             'original':{},'targets':{str(pid):originals[str(pid)] for pid in MOTION_PARAMETERS},
-            'initial_power_bits':initial_bits,'updates':[],'actual':{},'verified':False}
+            'initial_power_bits':initial_bits,'physical_unplugged_confirmed':initial_bits==1,
+            'updates':[],'actual':{},'verified':False}
     try:
         for pid in PARAMETERS:
             restore_guard(observer)

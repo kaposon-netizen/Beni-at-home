@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import uuid
 import signal
@@ -17,7 +18,7 @@ RATE = SAMPLE_RATE
 MAX_SECONDS = 30
 MAX_PCM = RATE * 2 * MAX_SECONDS
 FPS = 8
-FFMPEG = "/opt/homebrew/bin/ffmpeg"
+FFMPEG = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
 
 
 @dataclass

@@ -71,26 +71,10 @@ if (( !BENI_APP_ONLY )); then
 
   message '4/5 · Choose optional local models' '4/5 · 可选本地 AI 模型'
   if (( !BENI_SKIP_MODELS )) && [[ -t 0 ]]; then
-    message 'Text and vision models require a multi-GB download. Select models under AI features → AI settings.' '安装文字与视觉模型需要下载数 GB，之后可在「AI 功能 → AI 设置」选择。'
-    read -r "beni_reply?$(message 'Download Qwen3.5 4B, Gemma 4 E2B and MiniCPM-V 1B now?' '现在下载 Qwen3.5 4B、Gemma 4 E2B 和 MiniCPM-V 1B？') [y/N] " || beni_reply=""
+    read -r "beni_reply?$(message 'Install the shared Qwen4 text and vision model (about 30 GB)?' '安装对话和识图共用的 Qwen4 模型（约 30 GB）？') [y/N] " || beni_reply=""
     if [[ "$beni_reply" == [yY] ]]; then
-      mkdir -p family/data/ollama-models
-      export OLLAMA_HOST=127.0.0.1:11436 OLLAMA_MODELS="$BENI_DIR/family/data/ollama-models" OLLAMA_NO_CLOUD=1
-      if /usr/sbin/lsof -nP -iTCP:11436 -sTCP:LISTEN -t >/dev/null 2>&1; then
-        message 'The model port is in use. Stop the running Beni service before retrying this download.' '模型端口已被占用。请结束正在运行的 Beni 服务后再运行向导的下载步骤。'
-      else
-        ollama serve >family/data/model-install.log 2>&1 &
-        BENI_MODEL_PID=$!
-        for beni_try in {1..35}; do
-          if /usr/bin/curl -fsS --max-time 1 http://127.0.0.1:11436/api/tags >/dev/null 2>&1; then break; fi
-          sleep .2
-        done
-        ollama pull qwen3.5:4b
-        ollama pull gemma4:e2b
-        ollama pull openbmb/minicpm-v4.7:1b
-        kill "$BENI_MODEL_PID" 2>/dev/null || true
-        BENI_MODEL_PID=""
-      fi
+      if [[ ! -x family/data/local-models/runtime/llama-server ]]; then brew install llama.cpp; fi
+      "$BENI_PYTHON" family/install_qwen4.py
     fi
   fi
   if (( !BENI_WITH_VOICE && !BENI_SKIP_MODELS )) && [[ -t 0 ]]; then
@@ -119,7 +103,7 @@ cat >"$BENI_BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key><string>Beni@home</string>
   <key>CFBundleExecutable</key><string>LaunchBeni</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleShortVersionString</key><string>1.1.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSUIElement</key><true/>
 </dict>

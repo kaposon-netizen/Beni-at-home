@@ -130,6 +130,38 @@ class DataManager:
                 found.add(entry)
         return found
 
+    def _practice_takes(self):
+        base = self.root / "share-practice"
+        if base.is_symlink() or not base.is_dir():
+            return []
+        takes = []
+        for client_dir in base.iterdir():
+            if client_dir.is_symlink() or not client_dir.is_dir() or not ID.fullmatch(client_dir.name):
+                continue
+            for item in client_dir.iterdir():
+                if item.is_symlink() or not item.is_dir() or not ID.fullmatch(item.name):
+                    continue
+                try:
+                    stamp = item.stat().st_mtime
+                except OSError:
+                    continue
+                takes.append((stamp, item))
+        return takes
+
+    def _motion_wavs(self):
+        samples_dir = self.root / "activity/motion-samples"
+        if samples_dir.is_symlink() or not samples_dir.is_dir():
+            return []
+        wavs = []
+        for wav in samples_dir.glob("*.wav"):
+            if wav.is_symlink() or not re.fullmatch(r"[0-9a-f]{24}\.wav", wav.name):
+                continue
+            try:
+                wavs.append((wav.stat().st_mtime, wav, wav.stat().st_size))
+            except OSError:
+                continue
+        return wavs
+
     def usage(self):
         db = self.store.db
         moments, album_journal = self._album_entries()
@@ -137,16 +169,20 @@ class DataManager:
         moment_dirs = self._media_ids("moments", legacy)
         journal_dirs = self._media_ids("journal", legacy)
         orphan_clips = self._orphan_album_clips(journal_dirs)
+        practice_takes = self._practice_takes()
+        motion_wavs = self._motion_wavs()
         album_journal.update(moment_dirs | orphan_clips)
         logs = {r[0] for r in db.execute("SELECT id FROM family_log WHERE kind!='album'")}
         legacy.update(key for key in logs if not ID.fullmatch(key))
         log_dirs = journal_dirs - album_journal
         result = {
-            "album": {"records": len(moments | moment_dirs | orphan_clips),
+            "album": {"records": len(moments | moment_dirs | orphan_clips) + len(practice_takes),
                       "bytes": sum(_directory_bytes(self.root / "moments" / i) for i in moment_dirs)
-                               + sum(_directory_bytes(self.root / "journal" / i) for i in journal_dirs & album_journal)},
-            "logs": {"records": len(logs | log_dirs),
-                     "bytes": sum(_directory_bytes(self.root / "journal" / i) for i in log_dirs)},
+                               + sum(_directory_bytes(self.root / "journal" / i) for i in journal_dirs & album_journal)
+                               + sum(_directory_bytes(path) for _, path in practice_takes)},
+            "logs": {"records": len(logs | log_dirs) + len(motion_wavs),
+                     "bytes": sum(_directory_bytes(self.root / "journal" / i) for i in log_dirs)
+                              + sum(size for _, _, size in motion_wavs)},
         }
         for table, column in (("scene_examples", "jpeg"), ("item_sightings", "jpeg"),
                               ("guard_checks", "CAST(details AS BLOB)"),
@@ -173,6 +209,7 @@ class DataManager:
         wal = self.root / "family.sqlite3-wal"
         wal_bytes = wal.stat().st_size if wal.is_file() else 0
         result["database"] = {"bytes": database.stat().st_size + wal_bytes, "wal_bytes": wal_bytes}
+        result["diagnostics"] = {"bytes": _directory_bytes(self.root / "activity")}
         result["legacy"] = {"records": len(legacy)}
         return result
 
@@ -236,6 +273,31 @@ class DataManager:
                     count += db.execute("UPDATE household_items SET reference=NULL WHERE reference IS NOT NULL").rowcount
             for table, key in (("record_members", "entry_id"), ("record_member_review", "entry_id"), ("family_log", "id")):
                 db.executemany(f"DELETE FROM {table} WHERE {key}=?", ((i,) for i in entries))
+        extra_removed = 0
+        if category == "album":
+            for stamp, take_dir in self._practice_takes():
+                if before is not None and stamp >= before:
+                    continue
+                try:
+                    shutil.rmtree(take_dir)
+                    extra_removed += 1
+                    latest_file = take_dir.parent / "latest.json"
+                    if before is None and latest_file.is_file() and not latest_file.is_symlink():
+                        latest_file.unlink(missing_ok=True)
+                except OSError as error:
+                    failures.add(take_dir.name)
+                    removal_error = error
+        else:
+            for stamp, wav_path, _ in self._motion_wavs():
+                if before is not None and stamp >= before:
+                    continue
+                try:
+                    wav_path.unlink(missing_ok=True)
+                    extra_removed += 1
+                except OSError as error:
+                    failures.add(wav_path.name)
+                    removal_error = error
+        count += extra_removed
         self._checkpoint()
         if removal_error is not None:
             status = "partial" if count else "failed"
@@ -288,7 +350,7 @@ class DataManager:
         saved = json.loads(self.lock_path.read_text(encoding="utf-8"))
         if time.time() < saved.get("lock_until", 0):
             raise ValueError("尝试次数过多，请稍后再试")
-        if not isinstance(pin, str) or not re.fullmatch(r"\d{4,12}", pin):
+        if not isinstance(pin, str) or not re.fullmatch(r"[0-9]{4,12}", pin):
             raise ValueError("口令为 4 到 12 位数字")
         digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(saved["salt"]), 200_000)
         if not hmac.compare_digest(digest.hex(), saved["hash"]):

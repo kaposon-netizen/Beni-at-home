@@ -4,7 +4,7 @@ import math
 import re
 
 
-SCENE_MODEL = "openbmb/minicpm-v4.7:1b"
+SCENE_MODEL = "qwen3.5:4b"
 GRID = (16, 12)
 SCENE_CHANGE_LIMIT = 5
 RISKS = {"trip":"疑似绊倒风险", "wet":"疑似地面积水", "edge":"疑似台阶或落差",
@@ -66,7 +66,7 @@ def live_scene_scope(text):
     text = re.sub(r"^(?:(?:小[贝貝杯]|[贝貝]尼|beni|benny)(?![a-z])[，,:：\s]*){1,2}",
                   "", text.strip(), flags=re.IGNORECASE)
     text = text.rstrip("？?。！! ")
-    text = re.sub(r"^(?:请)?(?:帮我)?(?:看一下|看看|瞧瞧|看一看)", "", text)
+    text = re.sub(r"^(?:你能不能|你能|你可以|请)?(?:帮我|给我)?(?:看一下|看看|瞧瞧|看一看)", "", text)
     text = re.sub(r"^(?:你(?:能不能|能|可以)?(?:帮我)?(?:看一眼|看一下|看看|看)|猜猜看)[，, ]*(?=我手)", "", text)
     question = text.lower().replace("’", "'").strip()
     if re.fullmatch(r"(?:(?:hey beni|beni)[, ]+)?(?:(?:can|could) you (?:tell me|see) )?what(?: am i holding| i(?:'m| am) holding|(?:'s| is) in my hands?)(?: (?:right )?now)?", question):
@@ -88,7 +88,7 @@ def live_scene_scope(text):
     if re.fullmatch(r"(?:what (?:colou?r|shape) is (?:this|the (?:object|toy) in my hand|(?:the (?:object|thing) |what )i(?:'m| am) holding)|what is this|what's this)", question):
         return "detail"
     if re.fullmatch(
-            r"(?:你(?:果你)?)?(?:的)?(?:正?前面)[，, ]*(?:前面的)?(?:的)?"
+            r"(?:你(?:果你)?)?(?:的)?(?:正?前面|眼前)[，, ]*(?:前面的)?(?:的)?"
             r"(?:这[个個]|那[个個])?(?:是|有)(?:什么|什麼|啥)(?:东西|東西)?(?:你前面|呢|吗|嗎)?", text):
         return "front"
     if re.fullmatch(r"(?:我说|我說)?(?:你)?用(?:你的)?(?:摄像头|攝像頭|摄像|像像头|镜头|鏡頭)"

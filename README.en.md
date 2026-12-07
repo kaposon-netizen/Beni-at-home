@@ -1,6 +1,6 @@
 # Beni@home 小贝在家
 
-[中文](README.md) · v1.0
+[中文](README.md) · v1.1
 
 Beni can follow someone as they move and keep them in frame. Beni@home aims to help the robot understand what it sees. Is a child just walking past the camera, or are they holding up a model they’ve just built? If they’re walking past, Beni can keep watching. If they’re showing off their work, that’s a moment worth pausing to record from start to finish.
 
@@ -48,22 +48,22 @@ These screenshots come from the running console. Household footage, identifying 
 4. **Inspect the home.** Check configured places, save visual evidence of anything unusual for the family to review and notify the owner through authorized channels.
 5. **Provide a handheld remote.** Let family members use the Beni Remote app for preview, driving, photography and voice interaction.
 
-## Feature status in v1.0
+## Feature status in v1.1
 
 | Feature | Available today and limits of verification |
 | --- | --- |
-| Console and remote control | Native browser WebRTC handles the main camera and telemetry. The web controls, gamepad and paired handheld share control of Beni. Standing up, folding into the stowed position and basic driving have been observed on hardware. Jumps and flips depend on firmware, state and device acknowledgments. |
-| Album and journal | Beni@home selects photos automatically and saves preview clips on the Mac for immediate playback. The album can request HD recording on Beni and prefers an imported original. Export originals using the manufacturer's tools. The journal saves a five-second clip for each recorded event. Entries retain text and images when footage is insufficient. Both views support member filters and natural-language text searches. |
-| Conversation, memory and accessories | Beni@home captures speech through Beni’s microphone, transcribes it locally and cross-checks movement commands. It supports short-term conversation history, shared household memories and individual memories. Beni’s eye lights and the LT1 pixel display can show expressions and icons during conversation. Audio requires separate pairing. The release audio adapter has passed simulated transport tests and awaits a hardware retest. |
-| Object finding and navigation | Beni can survey a room before anyone names the missing object. When asked, it searches saved images. If the user accepts guidance, it checks the landmark and looks for the object again. Optional Qwen-Drive reviews route images. Distance measurements to a landmark have been recorded with Beni stationary, using its main camera. The software can receive and replay body-mounted stereo imagery and high-rate telemetry, and includes localization algorithms. Continuous stereo mapping on a real Beni, autonomous arrival at a waypoint and stopping there reliably still need hardware validation. |
-| Home guardian | Users can start or stop an inspection from the web console, by authorized voice command or through a paired personal WeChat ClawBot. For now, a person moves Beni to each calibrated checkpoint. The service checks the scene and saves visual evidence. It sends alerts through WeChat first, with SMS as a fallback. Delivery depends on the user’s settings and the notification service. |
+| Console and remote control | Native browser WebRTC handles main and stereo camera streams plus telemetry (25 s handshake cap, 120 s SDP cooldown, 50 Hz joystick with 200 ms watchdog, focus-loss disarm and local `HttpOnly` session authentication). Web controls, gamepad and the paired handheld (Bonjour `.local:8773` pinned-certificate HTTPS, physical shutter toggle for console/handheld auto-photo and long-press voice Q&A / push-to-talk) share control of Beni. Standing up, folding and basic driving have been observed on hardware; jumps and flips depend on firmware, power flags, state and acknowledgments. |
+| Album and journal | Supports multi-face enrollment matching in group shots, automatic photo selection and background-encoded preview clips on the Mac. The album can request HD recording on Beni and prefers imported originals. The journal saves a five-second clip per event, retaining text and images when footage is insufficient. Parent PIN lock protects storage cleanup, profiles, memories and settings. |
+| Conversation, memory and accessories | Captures speech through Beni’s microphone, auto-resumes wake standby on SDK connect, streams transcription with SenseVoice INT8 (Whisper fallback) and cross-checks movement commands with Paraformer, filters bystander side-talk and numeric playback echo, and supports short-term context, household/member memories, 14-LED expressions and LT1 pixel icons. Audio requires separate pairing. |
+| Object finding and navigation | Surveys rooms, searches saved frames, computes 6-DoF AprilTag 31–42 pose and horizontal planar range, evaluates IMU gravity-aligned 3D stereo clearance with separate forward and turn coverage checks that stop automatic movement when coverage is incomplete, fuses wheel/gyro motion priors, rejects outliers via reverse PnP and closes loops around SE(3) anchor centers, with optional Qwen-Drive visual review. Stationary landmark ranging and offline clearance replay on real stereo captures are verified; supervised continuous stereo driving and autonomous waypoint stopping still require hardware sign-off. |
+| Home guardian | Starts or stops from the web console, dual-factor enrolled adult voice (face + voiceprint) or a paired personal WeChat ClawBot, finalizing evidence clips before stopping. Alerts go to WeChat first with SMS fallback; unattended autonomous chassis patrol remains gated until live stereo navigation is verified on hardware. |
 | Games and parties | Red Light, Green Light, a family challenge wheel and Show and Tell support camera or spoken cues. Full-length multiplayer sessions await field validation. |
-| Automatic return to the charging dock | Planned, dependent on a compatible dock and manufacturer interfaces. |
+| Automatic return to the charging dock | Planned for future releases, dependent on a compatible dock and manufacturer interfaces. |
 
 ## Start on a Mac
 
 1. Keep the source in a permanent folder on an Apple Silicon Mac. Double-click `Install-Beni.command` and follow the prompts for the command-line tools and Homebrew. Models and robot voice support are optional downloads.
-2. Open `~/Applications/Beni@home.app` or run `./Start-Beni.command` from the source directory. Switch between English and Chinese in the top bar of the [local console](http://127.0.0.1:8765).
+2. Open `~/Applications/Beni@home.app` or run `./Start-Beni.command` from the source directory (run `./Stop-Beni.command` to stop background services). Switch between English and Chinese in the top bar of the [local console](http://127.0.0.1:8765).
 3. Enable SDK mode in the manufacturer's app and export your credentials. In **Settings → About → SDK credentials**, import the file, then choose **Connect Beni**. Start preview separately. The device and firmware must support the SDK features you use. Video preview also requires a browser that can decode H.265.
 4. In **AI features → AI settings**, choose installed local models or configure a cloud service. For a handheld, double-click `Install-Beni-Remote.command`, then pair it under **Accessories**. For Android build and usage instructions, see the [Beni Remote guide](family/xfj/README.md).
 
@@ -75,14 +75,14 @@ The Mac installer offers two independent downloads. Both are optional.
 
 | Installer option | Models and their roles |
 | --- | --- |
-| Text and vision | `qwen3.5:4b` (Chinese) and `gemma4:e2b` (English) handle local conversation and album selection. `openbmb/minicpm-v4.7:1b` interprets live scenes. |
-| Robot voice | Zipformer WenetSpeech 3.3M detects the wake word. Silero VAD detects speech boundaries. `mlx-community/whisper-small-mlx` transcribes Mandarin and `sherpa-onnx-paraformer-zh-small-2024-03-09` provides a second transcription for command checks. `mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-4bit` speaks the reply. |
+| Text and vision | Qwen4-35B-A3B uses about 30 GB of weights including its 3-bit GGUF and F16 vision projector. A single llama.cpp instance serves text and images; 24 GB unified-memory Macs automatically share this resident instance (`BENI_UNIFIED_VOICE_LLM=1`) instead of loading duplicate chat weights. |
+| Robot voice | Zipformer WenetSpeech 3.3M detects the wake word. Silero VAD detects speech boundaries. SenseVoice INT8 and `mlx-community/whisper-small-mlx` handle local transcription, while `sherpa-onnx-paraformer-zh-small-2024-03-09` provides an independent transcript for motion command checks. `mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-4bit` speaks the reply. |
 
-Chinese conversation and album selection default to `qwen3.5:4b`. English uses the multimodal `gemma4:e2b` model. Manual text, vision and voice selections in AI settings persist across language changes. Choose the default option to follow the console language again.
+English and Chinese use the same Qwen4 instance for local chat, visual questions and intent review. One selector in AI settings applies to text, spoken replies and vision. Album selection can ask the warm model for a short verdict.
 
 Ordinary conversation uses the speech transcript. Ask “What am I holding?” and Beni opens the preview on demand, takes a fresh frame and uses the vision model to answer. If the object is unclear, Beni says so. For “Who am I?”, Beni names a household member only when their enrolled identity matches.
 
-On a Mac with more unified memory and GPU capacity, try a larger model such as `qwen3.5:9b` for text and visual questions. You can keep the smaller reply model for faster conversation. With Beni@home running, download to its Ollama instance, then choose the new model under **AI features → AI settings** and save. [Qwen3.5 9B model card](https://ollama.com/library/qwen3.5:9b)
+You can select another installed multimodal Ollama model for all three tasks in **AI features → AI settings**.
 
 ```sh
 OLLAMA_HOST=127.0.0.1:11436 ollama pull qwen3.5:9b
@@ -99,7 +99,7 @@ Set up this model separately by placing these three files under `family/data/nav
 - `Qwen-Drive-1.0-4B-Q4_K_M.gguf`
 - `mmproj-Qwen-Drive-1.0-4B-F16.gguf`
 
-Make `llama-server` executable and restart the family service. When all three files are present, the service starts local inference on port `11437` with the alias `qwen-drive-4b`. The navigation model selection is independent of the console language.
+Navigation uses the shared model by default. To test Qwen-Drive separately, set `BENI_START_DEDICATED_NAV_MODEL=1` and select the dedicated navigation model.
 
 ## Credentials and privacy
 
@@ -117,7 +117,7 @@ For example, select `openai` as the provider and enter a model ID available to y
 
 On upgrade, initial setup imports the legacy SDK export and any existing Beni family-service settings. Values already saved in the current configuration take precedence. Unconfigured API keys remain empty.
 
-Photos, audio, facial features, voiceprints, memories and family records are processed on household devices and the Mac. Local-only chat disables cloud inference and live news and weather lookup. Hybrid mode may send a filtered question and relevant public text context to the selected provider. Guardian notifications require separate authorization. Beni@home sends media to WeChat only when the paired account requests it using the corresponding alert ID. Use Beni’s voice calling on a trusted home network because its media channel has no separate encryption.
+Photos, audio, facial features, voiceprints, memories and family records are processed on household devices and the Mac. The local console isolates cross-process requests with an `HttpOnly; SameSite=Strict` session cookie and supports a parent PIN lock across member profiles, memories, settings and data deletion. Local-only chat disables cloud inference and live news and weather lookup. Hybrid mode enforces bilingual (Chinese and English) PII blocking and credential redaction before sending allowed public questions and minimal text context to the selected provider. Guardian notifications require separate authorization. Beni@home sends media to WeChat only when the paired account requests it using the corresponding alert ID. Use Beni’s voice calling on a trusted home network because its media channel has no separate encryption.
 
 ## License
 

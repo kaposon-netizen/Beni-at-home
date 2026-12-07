@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import struct
 import sys
+import time
 
 from voice_input import (SAMPLE_RATE, MAX_BYTES, NoSpeech, conversational_text,
                          subtitle_credit, transcribe_pcm, whisper_model, whisper_read)
@@ -22,10 +23,18 @@ HEADER = struct.Struct("!I")
 class VoiceRecognition:
     def __init__(self):
         self.workers = {}
+        self.locks = {}
         self.failed = set()
         self.started = False
         self.last_backend = ""
         self.last_verifier = ""
+
+    def _lock(self, backend):
+        lock = self.locks.get(backend)
+        if lock is None:
+            lock = asyncio.Lock()
+            self.locks[backend] = lock
+        return lock
 
     def backends(self):
         if ("sensevoice" not in self.failed and SENSEVOICE_RUNTIME.is_file()
@@ -87,11 +96,12 @@ class VoiceRecognition:
             if verifying:
                 self.last_verifier = backend
             try:
-                process = await self.start_worker(backend, runtime)
-                async with asyncio.timeout(5):
-                    process.stdin.write(HEADER.pack(len(pcm)) + pcm)
-                    await process.stdin.drain()
-                    result = json.loads(await process.stdout.readline())
+                async with self._lock(backend):
+                    process = await self.start_worker(backend, runtime)
+                    async with asyncio.timeout(5):
+                        process.stdin.write(HEADER.pack(len(pcm)) + pcm)
+                        await process.stdin.drain()
+                        result = json.loads(await process.stdout.readline())
                 if backend == "whisper":
                     text = conversational_text(result)
                 else:

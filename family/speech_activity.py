@@ -40,16 +40,26 @@ def pcm_audio(pcm, sample_rate):
     return frame
 
 
-def detect(pcm, sample_rate, *, min_speech=MIN_SPEECH_SECONDS):
-    import av
+def speech_detector(min_speech, threshold=None):
     import sherpa_onnx
 
     config = vad_config()
     config.silero_vad.min_speech_duration = min_speech
-    config.silero_vad.min_silence_duration = 0.20
-    detector = sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=MAX_SECONDS + 1)
+    config.silero_vad.min_silence_duration = .20
+    if threshold is not None:
+        config.silero_vad.threshold = threshold
+    return sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=MAX_SECONDS + 1)
+
+
+def detect(pcm, sample_rate, *, detector=None):
+    import av
+
+    if detector is None:
+        detector = speech_detector(MIN_SPEECH_SECONDS)
+    else:
+        detector.reset()
     # Use the audio runtime's antialiasing resampler before evaluating 16 kHz speech.
-    resampler = av.AudioResampler(format="flt", layout="mono", rate=config.sample_rate)
+    resampler = av.AudioResampler(format="flt", layout="mono", rate=detector.config.sample_rate)
     for chunk in resampler.resample(pcm_audio(pcm, sample_rate)) + resampler.resample(None):
         detector.accept_waveform(chunk.to_ndarray().ravel())
     detector.flush()
@@ -104,71 +114,94 @@ class StreamingVad:
 
     async def reset(self):
         if self.process is not None:
-            try:
-                async with asyncio.timeout(.25):
-                    self.process.stdin.write(b"\x00")
-                    await self.process.stdin.drain()
-            except (OSError, TimeoutError):
-                await self.close()
+            lock = getattr(self, "_io_lock", None)
+            if lock is None:
+                lock = self._io_lock = asyncio.Lock()
+            async with lock:
+                if self.process is None:
+                    return
+                try:
+                    async with asyncio.timeout(.75):
+                        self.process.stdin.write(b"\x00")
+                        await self.process.stdin.drain()
+                except (OSError, TimeoutError):
+                    await self.close()
 
     async def classify(self, pcm):
         if self.process is None:
             return None
-        try:
-            async with asyncio.timeout(.25):
-                self.process.stdin.write(b"\x01" + pcm)
-                await self.process.stdin.drain()
-                result = await self.process.stdout.readexactly(1)
-            if result not in (b"\x00", b"\x01"):
-                raise ValueError("流式 VAD 响应无效")
-            return result == b"\x01"
-        except asyncio.CancelledError:
-            await self.close()
-            raise
-        except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
-            await self.close()
-            return None
+        lock = getattr(self, "_io_lock", None)
+        if lock is None:
+            lock = self._io_lock = asyncio.Lock()
+        async with lock:
+            if self.process is None:
+                return None
+            try:
+                async with asyncio.timeout(.75):
+                    self.process.stdin.write(b"\x01" + pcm)
+                    await self.process.stdin.drain()
+                    result = await self.process.stdout.readexactly(1)
+                if result not in (b"\x00", b"\x01"):
+                    raise ValueError("流式 VAD 响应无效")
+                return result == b"\x01"
+            except asyncio.CancelledError:
+                await self.close()
+                raise
+            except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
+                await self.close()
+                return None
 
     async def verify_turn(self, pcm):
         """Run the stricter whole-turn gate after streaming capture has ended."""
         validate_pcm(pcm, MIC_SAMPLE_RATE)
         if self.process is not None:
-            try:
-                async with asyncio.timeout(.5):
-                    self.process.stdin.write(b"\x02" + PCM_SIZE.pack(len(pcm)) + pcm)
-                    await self.process.stdin.drain()
-                    result = await self.process.stdout.readexactly(1)
-                if result in (b"\x00", b"\x01"):
-                    return result == b"\x01"
-            except asyncio.CancelledError:
-                await self.close()
-                raise
-            except (OSError, TimeoutError, asyncio.IncompleteReadError):
-                pass
-            await self.close()
+            lock = getattr(self, "_io_lock", None)
+            if lock is None:
+                lock = self._io_lock = asyncio.Lock()
+            async with lock:
+                if self.process is not None:
+                    try:
+                        async with asyncio.timeout(.85):
+                            self.process.stdin.write(b"\x02" + PCM_SIZE.pack(len(pcm)) + pcm)
+                            await self.process.stdin.drain()
+                            result = await self.process.stdout.readexactly(1)
+                        if result in (b"\x00", b"\x01"):
+                            return result == b"\x01"
+                    except asyncio.CancelledError:
+                        await self.close()
+                        raise
+                    except (OSError, TimeoutError, asyncio.IncompleteReadError):
+                        pass
+                    await self.close()
         return await contains_speech(pcm)
 
     async def interrupt_candidate(self, pcm, reference, *, noise_floor=0):
         """Return the echo-reduced recording when there is speech over playback."""
         if self.process is None:
             return b""
-        try:
-            async with asyncio.timeout(.25):
-                header = struct.pack("!III", len(pcm), len(reference), noise_floor)
-                self.process.stdin.write(b"\x03" + header + pcm + reference)
-                await self.process.stdin.drain()
-                result = await self.process.stdout.readexactly(1)
-                if result == b"\x01":
-                    return await self.process.stdout.readexactly(len(pcm))
-                if result == b"\x00":
-                    return b""
-        except asyncio.CancelledError:
+        lock = getattr(self, "_io_lock", None)
+        if lock is None:
+            lock = self._io_lock = asyncio.Lock()
+        async with lock:
+            if self.process is None:
+                return b""
+            try:
+                async with asyncio.timeout(.75):
+                    header = struct.pack("!III", len(pcm), len(reference), noise_floor)
+                    self.process.stdin.write(b"\x03" + header + pcm + reference)
+                    await self.process.stdin.drain()
+                    result = await self.process.stdout.readexactly(1)
+                    if result == b"\x01":
+                        return await self.process.stdout.readexactly(len(pcm))
+                    if result == b"\x00":
+                        return b""
+            except asyncio.CancelledError:
+                await self.close()
+                raise
+            except (OSError, TimeoutError, asyncio.IncompleteReadError):
+                pass
             await self.close()
-            raise
-        except (OSError, TimeoutError, asyncio.IncompleteReadError):
-            pass
-        await self.close()
-        return b""
+            return b""
 
     async def close(self):
         if self.process is not None:
@@ -185,11 +218,14 @@ def streaming_worker():
     import sherpa_onnx
 
     config = vad_config()
-    config.silero_vad.threshold = .30
+    config.silero_vad.threshold = .45
     config.silero_vad.min_speech_duration = .064
     # The dialogue applies its own pause guard after the model's short debounce.
     config.silero_vad.min_silence_duration = .064
     model = sherpa_onnx.VadModel.create(config)
+    # Confirmation windows overlap and can be only 200 ms long. Keep higher
+    # sensitivity on echo-reduced barge-in windows than on open-room turn tails.
+    interrupt_detector = speech_detector(config.silero_vad.min_speech_duration, .30)
     window = model.window_size()
     # Keep the lookback samples when the model's input window overlaps adjacent steps.
     stride = config.silero_vad.window_size
@@ -231,7 +267,7 @@ def streaming_worker():
                 # Require speech above the current room noise, including any remaining playback leak.
                 speech_floor = max(170, min(850, noise_floor * 2))
                 audible = float(np.mean(residual * residual)) >= speech_floor ** 2
-                if audible and detect(candidate + bytes(10 * FRAME_BYTES), MIC_SAMPLE_RATE, min_speech=.12):
+                if audible and detect(candidate + bytes(10 * FRAME_BYTES), MIC_SAMPLE_RATE, detector=interrupt_detector):
                     output.write(b"\x01" + candidate)
                 else:
                     output.write(b"\x00")

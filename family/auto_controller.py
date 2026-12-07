@@ -14,10 +14,10 @@ import time
 import uuid
 
 from workflows import check_workflow
-from brain import near_static_pair, scene_signal
+from brain import scene_signal
 from follow_vision import KeepsakeCandidate, keepsake_candidate
 from perception import empty_view
-from photographer import (CAMERA_MOVE_MAX_AGE, CAPTURE_FILES, SCENE_MAX_AGE, Calibration,
+from photographer import (CAMERA_MOVE_MAX_AGE, CAPTURE_FILES, PHOTO_DECISION_BUDGET, SCENE_MAX_AGE, Calibration,
                           Decision, ImageYawComposition, ShotPolicy, best_face_frame, best_family_frame, confirmed_group,
                           framing_error, framing_hint, quick_moment, spotlight_regions, spotlight_target, valid_boxes,
                           yaw_candidate)
@@ -43,11 +43,6 @@ class GuidedShot:
     start: float
     end: float
     frames: list
-
-    @property
-    def priority(self):
-        candidate = self.candidate
-        return candidate.local_motion, candidate.photo is not None, candidate.people
 
     @property
     def has_video_window(self):
@@ -98,12 +93,9 @@ class AutoPhotographer:
         self.survey = False
         self.scene_task = None
         self.context_task = None
-        self.guided_pending = None
         self.guided_seen = None
         self.context_next = 0.
         self.context_visible_at = 0.
-        self.context_activity = None
-        self.context_photo = None
         self.risk = None
         self.risk_voice = False
         self.warning_times = {}
@@ -291,12 +283,10 @@ class AutoPhotographer:
                 self.warning_times.clear()
                 self.survey_sample = self.survey_saved_signature = self.last_saved = None
                 self.context_next = self.context_visible_at = 0.
-                self.context_activity = self.context_photo = None
-                self.guided_pending = None
                 self.guided_seen = None
                 if tracking_mode or mode == 'capture_only' or strategy == 'showcase':
                     self.last_shot = -float('inf')
-                self.native_clip_enabled = native_clip if mode == "fixed" else mode != "capture_only"
+                self.native_clip_enabled = bool(native_clip) if mode == "fixed" else mode == "mobile"
                 self.native_note = ''
                 self.hub.begin_auto_frames(self.until)
                 if calibration:
@@ -498,7 +488,7 @@ class AutoPhotographer:
                 for item, timeout in ((scheduler,.75),(power,5),(tracking,2)))
                 or scheduler.get('data', {}).get('is_paused') != 0
                 or tracking.get('data', {}).get('status') != 0
-                or type(flags) is not int or flags & 10 or power['data'].get('soc',0) < 20):
+                or type(flags) is not int or not 0 <= flags <= 255 or flags & 3 or power['data'].get('soc',0) < 20):
             raise ValueError('自主寻拍需要电量充足、充电线拔下、跟随空闲且设备未暂停')
 
     async def stand_for_survey(self):
@@ -712,13 +702,13 @@ class AutoPhotographer:
                             active_target = chosen = None
                             search_since = time.monotonic()
                             self.last_decision = Decision('observe', reason='人物离开画面，等待重新入镜')
-                    if visible_since is not None and now - visible_since >= .65 and not self.effect_task:
+                    if visible_since is not None and (self.strategy == 'guided' or now - visible_since >= .65) and not self.effect_task:
                         if self.strategy == 'guided':
                             self.schedule_guided_keepsake(now)
-                        elif self.survey or (moving_follow and self.strategy == 'scene'):
-                            self.schedule_family_context(now)
                         else:
                             self.follow_moment(now, local_match=target is not None)
+                            if self.survey or (moving_follow and self.strategy == 'scene'):
+                                self.schedule_family_context(now)
                 await asyncio.sleep(.22)
         except asyncio.CancelledError:
             raise
@@ -746,31 +736,42 @@ class AutoPhotographer:
         reason = '双人连续同框' if result['people_count'] == 2 else '孩子连续清楚入镜'
         result.update(title='跟拍留念', reason=reason, cue='look' if self.allow_cues else 'none')
         pre_frames = [item for item in self.hub.frames if item[0] >= max(frame[0] - 4, self.follow_since)]
+        if now - frame[0] >= 1:
+            return
+        result['decision_ms'] = round(1000*(now-frame[0]))
         if self.accept_scene(result, frame, pre_frames):
             self.fast_group = box
             self.follow_people = result['people_count']
             self.hub.last_analysis = result
 
     def schedule_guided_keepsake(self, now):
-        if now-self.last_shot < FOLLOW_GROUP_GAP or (not self.context_task and now < self.context_next):
+        if self.context_task or self.hub.album_vote_busy or now-self.last_shot < FOLLOW_GROUP_GAP:
             return
-        candidate = keepsake_candidate(self.recent_people,now,self.follow_since,
-                                       photo_only=now-self.follow_since >= 5)
+        candidate = keepsake_candidate(self.recent_people, now, self.follow_since, photo_only=True)
         if candidate is None:
+            if not self.recent_people:
+                return
+            latest = self.recent_people[-1]
+            stamp = latest['captured_at']
+            if (len(self.recent_people) >= 2 and stamp >= self.follow_since
+                    and self.guided_seen != stamp and self.current_family_context(self.follow_since)
+                    and not self.hub.album_vote_busy and latest.get('faces')
+                    and latest.get('motion', {}).get('kind', 'unknown') == 'unknown'
+                    and confirmed_group(now, latest, self.recent_people[-2], allow_faces=True)):
+                self.guided_seen = stamp
+                self.hub.album_vote_busy = True
+                self.hub.spawn(self.hub.decide_album_frame(latest, self.recent_people[-2], self.until))
+            elif not self.hub.album_vote_busy:
+                self.hub.last_analysis = self.hub.missed_photo(stamp, '尚无清楚的人脸或连续动作证据')
+            return
+        if candidate.event[0] == self.guided_seen:
+            return
+        self.guided_seen = candidate.event[0]
+        if now-candidate.event[0] >= PHOTO_DECISION_BUDGET:
+            self.hub.last_analysis = self.hub.missed_photo(candidate.event[0], '候选帧已过期，继续观察')
             return
         shot = self.freeze_guided_shot(candidate)
-        rank = candidate.event[0], shot.priority
-        if self.guided_seen is not None and rank <= self.guided_seen:
-            return
-        self.guided_seen = rank
-        if self.context_task:
-            # Analyse at most one more window after a rejected result. Keep the
-            # best frame set even if its preview frames expire during inference.
-            if self.guided_pending is None or shot.priority > self.guided_pending.priority:
-                self.guided_pending = shot
-            return
-        self.context_next = now + 2.
-        self.context_task = asyncio.create_task(self.guided_keepsake(shot,self.owner))
+        self.context_task = asyncio.create_task(self.guided_keepsake(shot, self.owner))
 
     def freeze_guided_shot(self, candidate):
         event_at = candidate.event[0]
@@ -798,31 +799,33 @@ class AutoPhotographer:
 
     async def guided_keepsake(self, shot, owner):
         try:
-            for _ in range(2):
-                if not shot or self.owner != owner or time.monotonic()-shot.candidate.event[0] > 12:
-                    return
-                candidate = shot.candidate
-                async with asyncio.timeout(12):
-                    result = await self.hub.brain.guided_keepsake(candidate)
-                if self.owner != owner or time.monotonic()-candidate.event[0] > 18:
-                    return
-                if result['capture'] in ('video','both') and not shot.has_video_window:
-                    result['capture'] = 'photo' if result['capture']=='both' else 'none'
-                result['interesting'] = result['capture'] != 'none'
-                self.hub.last_analysis = result
-                if result['interesting']:
-                    self.last_shot = time.monotonic()
-                    cutoff = asyncio.get_running_loop().create_future()
-                    cutoff.set_result(shot.end)
-                    await self.archive_scene(result,candidate.event,shot.frames,preferred_photo=candidate.photo,
-                                             window_start=shot.start,cutoff=cutoff)
-                    return
-                shot, self.guided_pending = self.guided_pending, None
-        except (ValueError,RuntimeError,OSError,TimeoutError):
-            if self.owner == owner:
-                self.hub.last_analysis = {'capture':'none','reason':'本机留念判断暂时不可用，继续观察'}
+            candidate = shot.candidate
+            stamp, jpeg = candidate.event
+            video = candidate.local_motion and shot.has_video_window
+            photo = candidate.photo is not None
+            capture = ('both' if photo else 'video') if video else ('photo' if photo else 'none')
+            vote = await self.hub.photo_review(jpeg, stamp) if capture != 'none' else None
+            now = time.monotonic()
+            if self.owner != owner or not self.active:
+                return
+            if now-stamp >= 1:
+                self.hub.last_analysis = self.hub.missed_photo(stamp, '候选帧已过期，继续观察')
+                return
+            if vote is False:
+                capture = 'none'
+            result = dict(capture=capture, interesting=capture != 'none', cue='none', title='跟拍留念',
+                          people_count=candidate.people, decision_ms=round(1000*(now-stamp)),
+                          semantic_review='unavailable' if vote is None else 'keep' if vote else 'skip',
+                          reason='视觉复核跳过本帧' if vote is False else '人物动作与构图' if video else
+                                 '人物连续清楚入镜' if photo else '有效片段过短')
+            self.hub.last_analysis = result
+            if result['interesting']:
+                self.last_shot = now
+                cutoff = asyncio.get_running_loop().create_future()
+                cutoff.set_result(shot.end)
+                await self.archive_scene(result,candidate.event,shot.frames,preferred_photo=candidate.photo,
+                                         window_start=shot.start,cutoff=cutoff)
         finally:
-            self.guided_pending = None
             self.context_task = None
 
     def schedule_family_context(self, now):
@@ -851,31 +854,12 @@ class AutoPhotographer:
                 return
             if not self.allow_cues or (self.risk and time.time() - self.risk['at'] < 8):
                 result['cue'] = 'none'
-            self.hub.last_analysis = result
+            # Semantic descriptions enrich the journal. The tracking loop has already
+            # made the live capture decision from fresh frames.
             if result['activity'] not in ('unknown', 'passing'):
                 self.hub.journal.observe(frames[-1], {**result, 'people': result['people_count'] > 0})
-            if not result['interesting']:
-                return
-            frame = frames[result['best_frame_index']]
-            now = time.monotonic()
-            if now - frame[0] > 6:
-                return
-            same_activity = result['activity'] == self.context_activity and result['people_count'] == self.follow_people
-            if same_activity:
-                if now - self.last_shot < FOLLOW_CAPTURE_GAP:
-                    return
-                if not result['motion_observed'] and self.context_photo and await near_static_pair(self.context_photo,frame[1]):
-                    return
-            if not self.current_family_context(lock_time):
-                return
-            prior = [item for item in self.hub.frames if item[0] >= max(lock_time,frame[0]-4)]
-            if self.accept_scene(result,frame,prior):
-                self.context_activity = result['activity']
-                self.context_photo = frame[1]
-                self.follow_people = result['people_count']
         except (ValueError,RuntimeError,OSError,TimeoutError):
-            if self.current_family_context(lock_time):
-                self.hub.last_analysis = {'capture':'none','reason':'本机场景判断暂时不可用，继续观察'}
+            return
         finally:
             self.context_task = None
 
@@ -906,7 +890,7 @@ class AutoPhotographer:
             if self.mode in ('spotlight','follow'):
                 self.follow_cutoff = asyncio.get_running_loop().create_future()
                 options = {'window_start': self.follow_since, 'cutoff': self.follow_cutoff}
-            elif self.mode == 'capture_only':
+            elif self.mode == 'capture_only' or 'decision_ms' in result:
                 options = {'preferred_photo': frame}
             self.effect_task = asyncio.create_task(self.archive_scene(result, frame, recent, **options))
             return True
@@ -933,7 +917,7 @@ class AutoPhotographer:
                 self.shot_note = '选取同一瞬间脸部更清楚的照片' if nearby else '保留模型选中的原始画面'
             original_frame = nearby or frame
             live_block = ''
-            if now - frame[0] > 8:
+            if result.get('archive_only') or now - frame[0] >= 1:
                 live_block = '发现的瞬间已过去'
             elif not people_visible or (cutoff is not None and cutoff.done()):
                 live_block = '当前画面未确认有人'

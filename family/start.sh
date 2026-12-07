@@ -59,7 +59,7 @@ if command -v ollama >/dev/null; then
     print -u2 '本机模型服务尚未就绪。控制台仍会启动，模型错误可在 AI 设置中查看。'
   fi
 fi
-if [[ -x "$BENI_FAMILY_DIR/data/navigation-model/llama-b12623/llama-server" &&
+if [[ "${BENI_START_DEDICATED_NAV_MODEL:-0}" == 1 && -x "$BENI_FAMILY_DIR/data/navigation-model/llama-b12623/llama-server" &&
       -r "$BENI_FAMILY_DIR/data/navigation-model/Qwen-Drive-1.0-4B-Q4_K_M.gguf" &&
       -r "$BENI_FAMILY_DIR/data/navigation-model/mmproj-Qwen-Drive-1.0-4B-F16.gguf" ]]; then
   start_port 11437 navigation-model.log /bin/zsh "$BENI_FAMILY_DIR/navigation-model.sh"
@@ -67,7 +67,7 @@ fi
 start_port 8765 console.log "$BENI_PYTHON" -u "$BENI_ROOT_DIR/console/server.py"
 start_port "$BENI_FAMILY_PORT" family.log "$BENI_PYTHON" -u "$BENI_FAMILY_DIR/server.py" "$@"
 for beni_attempt in {1..20}; do [[ -f "$BENI_FAMILY_DIR/data/bridge-token" ]] && break; sleep .2; done
-if command -v node >/dev/null && [[ -d "$BENI_FAMILY_DIR/media/node_modules/werift" ]]; then
+if [[ "${BENI_ENABLE_NODE_MEDIA:-0}" == 1 ]] && command -v node >/dev/null && [[ -d "$BENI_FAMILY_DIR/media/node_modules/werift" ]]; then
   start_port 8772 media.log node "$BENI_FAMILY_DIR/media/worker.mjs"
 fi
 if [[ -f "$BENI_FAMILY_DIR/data/gateway.json" ]]; then

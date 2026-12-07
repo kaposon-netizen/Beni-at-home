@@ -7,8 +7,8 @@ import argparse
 import asyncio
 import base64
 from collections import deque
-from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
 import hashlib
 import hmac
 import ipaddress
@@ -30,14 +30,15 @@ from aiohttp import web
 
 from album_original import import_original
 from activity_log import activity_source
-from audio import SNAPSHOT_HEADER, OpusEncoder, speak_pcm
-from biometrics import embed as identity_embed, enrollment_pcm, match as identity_match, model_available
+from audio import SNAPSHOT_HEADER, OpusEncoder, speak_pcm, tempo_pcm
+from biometrics import embed as identity_embed, embed_faces as identity_embed_faces, enrollment_pcm, match as identity_match, model_available
 from private_config import conversation_language
 from brain import language_model
 from brain import Brain, SYSTEM, scene_signal
 from cloud_agent import AgentReply, CLOUD_PROVIDERS, CLOUD_SYSTEM, configured_cloud_agent, load_cloud_agent
 from data_management import DataManager
-from dialogue import FIRST_COMMAND_SECONDS, MAX_IDLE_SECONDS, FamilyDialogue
+from dialogue import FIRST_COMMAND_SECONDS, MAX_IDLE_SECONDS, FamilyDialogue, addresses_robot
+from directed_speech import is_side_talk_reply, side_talk_reason
 from store import FAMILY_MEMORY, Store, household_label
 from household import activity_reply, checked_item, last_seen, simulate_point
 from landmarks import LANDMARKS, calibrate_preview, detect_landmarks, stable_landmarks
@@ -45,12 +46,14 @@ from navigation import MODEL_ALIAS, ROUTE_REVIEW_PROMPT, ROUTE_REVIEW_PROPERTIES
 from auto_controller import AutoPhotographer
 from perception import PeopleDetector, empty_view
 from follow_vision import GuidedVision, SAMPLE_INTERVAL
-from photographer import CAMERA_MOVE_MAX_AGE, CAPTURE_FILES, quick_moment
+from photographer import CAMERA_MOVE_MAX_AGE, CAPTURE_FILES, PHOTO_DECISION_BUDGET, local_photo_decision
+from photographer import SHOWCASE_VOTE_AGE, same_showcase_view, showcase_view
 from memory_rules import explicit_memory, family_memory_question, family_recall, factual_recall, pending_todo_reply
 from interaction import skill_intent, voice_intent
 import intent_plan
 from workflows import FEATURE_NAMES, check_workflow
 from live_info import LiveInfo, clock_reply
+from companion import recent_public_poem, repeats_recent_poem
 from persona import VOICE_SYSTEM
 from privacy import cloud_question_allowed, private_context
 from eye_expression import preview_frames
@@ -67,6 +70,10 @@ from record_search import plan_search
 from object_hunt import ObjectHunt
 from guardian import HouseholdGuardian
 from voice_input import transcribe_pcm
+
+_DEFAULT_SPEAK_PCM = speak_pcm
+_DEFAULT_TRANSCRIBE_PCM = transcribe_pcm
+_DEFAULT_IDENTITY_EMBED = identity_embed
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -155,16 +162,12 @@ def jpeg_size(data):
 
 
 @dataclass
-class SceneWindow:
-    """Pin the frames around one inference so expiry in the live buffer is harmless."""
-    until: float
-    frames: list
-    bytes_used: int
-
-    def append(self, stamp, jpeg):
-        if stamp <= self.until and self.bytes_used + len(jpeg) <= FRAME_BUFFER_BYTES:
-            self.frames.append((stamp, jpeg))
-            self.bytes_used += len(jpeg)
+class ShowcaseVote:
+    session: float
+    stamp: float
+    view: object
+    answer: asyncio.Future
+    inference: asyncio.Task | None = None
 
 
 class Hub:
@@ -185,11 +188,11 @@ class Hub:
         self.live_info = LiveInfo(self.root)
         self.navigation_vision = NavigationVision()
         self.bridge_url = bridge_url
+        self._http = None
         self.frame = None
         self.frame_at = 0.
         self.frames = deque()
         self.frame_bytes = 0
-        self.scene_window = None
         self.album_until = 0.
         self.director_until = 0.
         self.voice_cues = False
@@ -224,11 +227,19 @@ class Hub:
         self.remote_photo_lock = asyncio.Lock()
         self.practice = SharePractice(self.root)
         self.people=PeopleDetector()
+        self.showcase_people = PeopleDetector('--showcase')
         self.guided=GuidedVision(self.root)
         self.guided_sample_at=0.
+        self.guided_detection_task = None
         self.detect_busy=False
-        self.fast_vision_gate = fast_vision_gate
-        self.empty_scene_skips = 0
+        self.fast_vision_gate = True  # Legacy option remains accepted by existing launchers.
+        self.album_vote_busy = False
+        self.album_result_stamp = 0.
+        self.album_vote = None
+        self.showcase_votes = deque(maxlen=4)
+        self.showcase_frames = deque(maxlen=4)
+        self.showcase_review_lock = asyncio.Lock()
+        self.observer_previous = None
         self.scene_reviews = deque(maxlen=6)
         self.scene_context = None
         self.scene_error = ""
@@ -244,12 +255,12 @@ class Hub:
 
     def apply_models(self):
         settings = self.studio.models
-        self.brain.model = settings["local"] or self.base_models[0]
-        self.brain.vision_model = settings["vision"] or self.base_models[1]
-        self.brain.vision_override = settings["vision"] or None
+        shared = settings["local"] or self.base_models[0] or self.base_models[1] or language_model()
+        self.brain.model = shared
+        self.brain.vision_model = shared
 
     def voice_choice(self, requested=None):
-        return self.studio.models["voice"] or requested or self.default_voice_model or self.brain.model
+        return self.brain.model
 
     def member_context(self, member):
         profile = self.store.member_profile(member["id"])
@@ -313,6 +324,17 @@ class Hub:
         await self.stop_voice("remote:"+client_id)
         await self.remote_photo("remote:"+client_id,False)
         await self.practice.cancel(client_id)
+        if self.hunt.shared_remote == client_id:
+            self.hunt.shared_remote = None
+            self.hunt.offer_id = None
+
+    async def _loopback_session(self):
+        if self._http is None or self._http.closed:
+            self._http = aiohttp.ClientSession(trust_env=False)
+        return self._http
+
+    def voice_turn_active(self):
+        return bool((self.dialogue.active and self.dialogue.phase != "armed") or self.question_lock.locked())
 
     async def bridge(self, action, **values):
         timeout = 8
@@ -330,13 +352,13 @@ class Hub:
         detail = {key: values[key] for key in ("pose", "command", "preset", "enabled", "mode","direction")
                   if type(values.get(key)) in (str, bool)}
         try:
-            async with aiohttp.ClientSession(trust_env=False) as client:
-                async with client.post(self.bridge_url + "/api/family/bridge", json={"action": action, **values},
-                    headers={"Authorization": "Bearer " + self.token}, allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=timeout)) as response:
-                    value = await response.json()
-                    if response.status != 200:
-                        raise ValueError(value.get("error", "Beni 控制台暂不可用"))
+            client = await self._loopback_session()
+            async with client.post(self.bridge_url + "/api/family/bridge", json={"action": action, **values},
+                headers={"Authorization": "Bearer " + self.token}, allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=timeout)) as response:
+                value = await response.json()
+                if response.status != 200:
+                    raise ValueError(value.get("error", "Beni 控制台暂不可用"))
             if category:
                 result = {key: value[key] for key in ("confirmed", "stop_confirmed", "accepted", "sent", "ret_code", "connected")
                           if isinstance(value, dict) and type(value.get(key)) in (bool, int)}
@@ -374,7 +396,7 @@ class Hub:
     def remote_photo_active(self, owner):
         return self.auto.active and self.remote_photo_session == (owner, self.auto.owner)
 
-    async def remote_photo(self, owner, enabled):
+    async def remote_photo(self, owner, enabled, *, stop_any=False):
         if type(enabled) is not bool:
             raise ValueError("请明确开始或结束自动拍摄")
         async with self.remote_photo_lock:
@@ -384,29 +406,35 @@ class Hub:
             elif not enabled and self.remote_photo_active(owner):
                 await self.auto.stop(owner=self.remote_photo_session[1])
                 self.remote_photo_session = None
-            return {"active": self.remote_photo_active(owner)}
+            elif not enabled and stop_any and (self.auto.active or self.auto.starting):
+                await self.auto.stop()
+                self.remote_photo_session = None
+            return {"active": bool(self.auto.active or self.auto.starting) if stop_any else self.remote_photo_active(owner)}
 
     def begin_auto_frames(self, until):
         self.frame = None
         self.frame_at = 0.
         self.frames.clear()
         self.frame_bytes = 0
-        self.scene_window = None
         self.last_analysis = None
+        self.album_vote = self.observer_previous = None
+        self.clear_showcase_votes()
         self.scene_context = None
         self.scene_error = ""
         self.last_error = ''
         self.director_until = until
         self.voice_cues = False
-        self.empty_scene_skips = 0
         self.guided.reset()
         self.guided_sample_at = 0.
 
     def end_auto_frames(self):
+        if self.guided_detection_task is not None:
+            self.guided_detection_task.cancel()
         self.director_until = 0.
+        self.observer_previous = self.album_vote = None
+        self.clear_showcase_votes()
         self.frames.clear()
         self.frame_bytes = 0
-        self.scene_window = None
         self.scene_context = None
         self.scene_error = ""
 
@@ -596,12 +624,19 @@ class Hub:
             if not any(tag["id"] == tag_id for tag in landmarks):
                 return {**review_waypoint(tag_id, landmarks), "visual": None, "model": "skipped"}
             try:
-                if self.studio.data.get("navigation") == "local":
+                if self.studio.data.get("navigation", "dedicated") == "local":
                     raw = await self.brain.household_vision(ROUTE_REVIEW_PROMPT, [images[-1]],
                                                             ROUTE_REVIEW_PROPERTIES, edge=480)
                     visual, model_status = checked_review(raw), self.brain.vision_model
                 else:
-                    visual, model_status = await self.navigation_vision.review(images[-1]), MODEL_ALIAS
+                    try:
+                        visual, model_status = await self.navigation_vision.review(images[-1]), MODEL_ALIAS
+                    except (aiohttp.ClientConnectorError, ValueError) as nav_exc:
+                        if isinstance(nav_exc, ValueError) and "HTTP 404" not in str(nav_exc):
+                            raise
+                        raw = await self.brain.household_vision(ROUTE_REVIEW_PROMPT, [images[-1]],
+                                                                ROUTE_REVIEW_PROPERTIES, edge=480)
+                        visual, model_status = checked_review(raw), self.brain.vision_model
             except (aiohttp.ClientError, TimeoutError, ValueError, RuntimeError, OSError):
                 visual = None
                 model_status = "unavailable"
@@ -692,13 +727,13 @@ class Hub:
 
     async def media(self,action,values=None):
         if action not in ('state','connect','disconnect','clip'):raise ValueError('媒体操作未开放')
-        async with aiohttp.ClientSession(trust_env=False) as client:
-            async with client.request('GET' if action=='state' else 'POST','http://127.0.0.1:8772/'+action,
-                json=values if action!='state' else None,headers={'Authorization':'Bearer '+self.token},
-                timeout=aiohttp.ClientTimeout(total=20 if action=='clip' else 3)) as response:
-                result=await response.json()
-                if response.status!=200:raise ValueError(result.get('error','后台媒体接收进程暂不可用'))
-                return result
+        client = await self._loopback_session()
+        async with client.request('GET' if action=='state' else 'POST','http://127.0.0.1:8772/'+action,
+            json=values if action!='state' else None,headers={'Authorization':'Bearer '+self.token},
+            timeout=aiohttp.ClientTimeout(total=20 if action=='clip' else 3)) as response:
+            result=await response.json()
+            if response.status!=200:raise ValueError(result.get('error','后台媒体接收进程暂不可用'))
+            return result
 
     def add_frame(self, jpeg, age=0.):
         jpeg_size(jpeg)
@@ -712,50 +747,253 @@ class Hub:
             self.frame_bytes += len(jpeg)
             while self.frames and (now - self.frames[0][0] > 12 or self.frame_bytes > FRAME_BUFFER_BYTES):
                 self.frame_bytes -= len(self.frames.popleft()[1])
-            if self.scene_window:
-                self.scene_window.append(now, jpeg)
+        active = self.auto.active
+        observing = self.director_until > time.monotonic()
         sensing_needed = self.auto.mode not in ('fixed', 'capture_only') or self.auto.effect_task or now-self.auto.last_shot >= 29
-        guided = self.auto.strategy == 'guided'
-        if (self.auto.active and not self.detect_busy and sensing_needed
-                and (not guided or now-self.guided_sample_at >= SAMPLE_INTERVAL)):
-            if guided:
-                self.guided_sample_at = now
-            self.detect_busy=True;self.spawn(self.detect_people(jpeg,now))
+        guided = active and self.auto.strategy == 'guided'
+        if observing and not self.detect_busy and (not active or sensing_needed):
+            if not guided or now-self.guided_sample_at >= SAMPLE_INTERVAL:
+                if guided:
+                    self.guided_sample_at = now
+                self.detect_busy = True
+                self.spawn(self.detect_people(jpeg, now, self.director_until))
+        elif observing and self.detect_busy and active and sensing_needed and self.auto.strategy == 'showcase':
+            # Apple Vision's first request can span several camera frames. Keep a
+            # short bounded queue while it starts, then discard any expired frame.
+            self.showcase_frames.append((jpeg, now, self.director_until))
         return True
 
-    async def detect_people(self,jpeg,captured_at):
+    async def detect_guided(self, jpeg, stamp):
+        # Give a warm YOLO/flow worker a short head start. Leave an in-flight
+        # cold inference running so the next sample can use the warm worker.
+        if self.guided_detection_task is None or self.guided_detection_task.done():
+            task = self.guided_detection_task = self.spawn(self.guided.observe(jpeg, stamp))
+            done, _ = await asyncio.wait({task}, timeout=.12)
+            if done and not task.cancelled() and not task.exception():
+                observation = task.result()
+                if observation:
+                    return observation
+        return await self.people.detect(jpeg, stamp)
+
+    async def detect_people(self, jpeg, captured_at, session):
+        auto = self.auto
+        limit = captured_at + PHOTO_DECISION_BUDGET
         try:
-            if self.auto.strategy == 'guided':
-                result=await self.guided.observe(jpeg,captured_at)
+            async with asyncio.timeout(max(0., limit-time.monotonic())):
+                detect = self.people.detect
+                if auto.active and auto.strategy == 'guided':
+                    detect = self.detect_guided
+                elif auto.active and auto.strategy == 'showcase':
+                    detect = self.showcase_people.detect
+                result = await detect(jpeg, captured_at)
+            if self.director_until != session or time.monotonic() >= session:
+                return
+            if result is None:
+                raise ValueError('人物检测器忙')
+            previous = auto.latest_people if auto.active else None
+            observation = {**result, 'jpeg': jpeg}
+            if not auto.active:
+                if self.observer_previous and self.observer_previous[0] == session:
+                    previous = self.observer_previous[1]
+                self.observer_previous = (session, observation)
+            if auto.active and captured_at >= auto.started_at:
+                auto.latest_people = observation
+                auto.recent_people.append(observation)
+                if auto.mode != 'spotlight' and auto.fast_group and empty_view(auto.recent_people, captured_at):
+                    auto.fast_group = None
+            if auto.active and auto.mode in ('yaw', 'spotlight', 'follow'):
+                return
+            if auto.active and (auto.effect_task or auto.mode in ('fixed', 'capture_only') and captured_at-auto.last_shot < 30):
+                return
+            if auto.active and auto.mode == 'mobile':
+                plan = auto.scene
+                if (captured_at < auto.policy.next_capture or
+                        plan and plan.reframe and captured_at-plan.frame[0] <= CAMERA_MOVE_MAX_AGE):
+                    return
+            # At 8 FPS, a single semantic vote can span several different scenes.
+            # Evaluate every freshly detected frame while one vote is in progress.
+            self.spawn(self.decide_album_frame(observation, previous, session))
+        except (TimeoutError, OSError, ValueError, RuntimeError):
+            if self.director_until == session and time.monotonic() < session:
+                self.album_result_stamp = captured_at
+                self.last_analysis = self.missed_photo(captured_at, '人物检测未及时完成')
+                if auto.active:
+                    auto.latest_people = {'captured_at': captured_at, 'error': 'local_detection_failed'}
+                    auto.recent_people.append(auto.latest_people)
+        finally:
+            self.detect_busy = False
+            while self.showcase_frames:
+                image, stamp, owner = self.showcase_frames.popleft()
+                if (owner == self.director_until and auto.active and auto.strategy == 'showcase'
+                        and time.monotonic() < min(owner, stamp+PHOTO_DECISION_BUDGET)):
+                    self.detect_busy = True
+                    self.spawn(self.detect_people(image, stamp, owner))
+                    break
+
+    @staticmethod
+    def missed_photo(stamp, reason):
+        return dict(capture='none', interesting=False, cue='none', reason=reason,
+                    decision_ms=round(1000*(time.monotonic()-stamp)))
+
+    async def photo_review(self, jpeg, stamp, *, showcase=False, budget=PHOTO_DECISION_BUDGET):
+        # Use only the budget remaining for this exact frame. A busy or cold worker
+        # skips this request instead of making a second model resident or queueing it.
+        remaining = stamp + budget - time.monotonic()
+        if remaining > .05:
+            try:
+                async with asyncio.timeout(remaining):
+                    return await self.brain.photo_vote(jpeg, showcase=showcase)
+            except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, OSError):
+                pass
+        return None
+
+    def clear_showcase_votes(self):
+        self.showcase_frames.clear()
+        for entry in self.showcase_votes:
+            if entry.inference:
+                entry.inference.cancel()
+            entry.answer.cancel()
+        self.showcase_votes.clear()
+
+    async def classify_showcase_view(self, entry, jpeg):
+        # Allow one other distinct view to wait behind an album vote. Never
+        # queue a photo behind chat, which has priority in the shared worker.
+        async with self.showcase_review_lock:
+            value = await self.photo_review(jpeg, entry.stamp, showcase=True, budget=1.6)
+            if not entry.answer.done():
+                entry.answer.set_result(value)
+
+    async def review_showcase(self, jpeg, stamp, session, local_vote=None):
+        current = await asyncio.to_thread(showcase_view, jpeg)
+        if self.director_until != session or time.monotonic() >= stamp+PHOTO_DECISION_BUDGET:
+            return None
+        for entry in reversed(self.showcase_votes):
+            if entry.session != session or not 0 <= stamp-entry.stamp <= SHOWCASE_VOTE_AGE:
+                continue
+            if entry.answer.cancelled() or entry.answer.done() and entry.answer.result() is None:
+                continue
+            if same_showcase_view(entry.view, current):
+                break
+        else:
+            entry = ShowcaseVote(session, stamp, current, asyncio.get_running_loop().create_future())
+            if local_vote is None:
+                running = sum(e.inference is not None and not e.inference.done() for e in self.showcase_votes)
+                if running >= 2:
+                    return None
+                entry.inference = self.spawn(self.classify_showcase_view(entry, jpeg))
+            self.showcase_votes.append(entry)
+        if local_vote is not None:
+            if entry.inference and not entry.inference.done():
+                entry.inference.cancel()
+            if entry.answer.done() and entry.answer.result() is not local_vote:
+                entry.answer = asyncio.get_running_loop().create_future()
+            if not entry.answer.done():
+                entry.answer.set_result(local_vote)
+            return local_vote
+        try:
+            async with asyncio.timeout(max(0., stamp+PHOTO_DECISION_BUDGET-time.monotonic())):
+                return await asyncio.shield(entry.answer)
+        except TimeoutError:
+            return None
+
+    async def shared_photo_review(self, jpeg, stamp, session, signature):
+        # Reuse a vote on the exact same pixels. For distinct frames the occupied
+        # worker stays single-slot and the current local judgement is immediately usable.
+        cached = self.album_vote
+        if cached and cached[0] == (session, signature) and stamp-cached[1] <= .85:
+            task = cached[2]
+        elif cached and not cached[2].done():
+            return None
+        else:
+            task = self.spawn(self.photo_review(jpeg, stamp))
+            self.album_vote = (session, signature), stamp, task
+        return await asyncio.shield(task)
+
+    async def decide_album_frame(self, observation, previous, session):
+        auto = self.auto
+        stamp, jpeg = observation['captured_at'], observation['jpeg']
+        try:
+            fast = auto.active and auto.strategy == 'fast'
+            showcase = auto.active and auto.strategy == 'showcase'
+            async with asyncio.timeout(max(0., stamp+PHOTO_DECISION_BUDGET-time.monotonic())):
+                result, group = await asyncio.to_thread(local_photo_decision, observation, previous,
+                    centered=auto.active and auto.mode == 'capture_only', baseline=auto.fast_group if fast else None,
+                    keep_clip=fast or auto.active and auto.native_clip_enabled)
+            if result['interesting'] and not fast:
+                item = observation.get('displayed_object') if showcase else None
+                if showcase:
+                    local_vote = True if item else None
+                    if observation.get('showcase_exclude') == 'working_below':
+                        local_vote = False
+                        result['showcase_evidence'] = 'working_below'
+                    elif result.get('showcase_evidence') == 'unresolved_target':
+                        local_vote = False
+                    vote = await self.review_showcase(jpeg, stamp, session, local_vote)
+                else:
+                    vote = await self.shared_photo_review(jpeg, stamp, session, hashlib.sha256(jpeg).digest())
+                if vote is False or (showcase and vote is not True):
+                    result.update(capture='none', interesting=False, reason='未确认正在展示作品' if showcase else '视觉复核跳过本帧')
+                if vote is True and showcase:
+                    result.update(activity='show_work', title='作品展示', reason='视觉复核确认正在展示作品')
+                    if item:
+                        result.update(reason='人物面向镜头，手指指向另一只手托起的可辨识物品',
+                                      showcase_evidence='gesture_and_object', displayed_object=item)
+                result['semantic_review'] = 'unavailable' if vote is None else 'keep' if vote else 'skip'
+            now = time.monotonic()
+            if self.director_until != session or now >= session:
+                return
+            if auto.active and auto.mode in ('follow', 'spotlight') and (
+                    not auto.follow_since or stamp < auto.follow_since or not auto.current_family_context(auto.follow_since)):
+                return
+            if now-stamp >= 1:
+                self.last_analysis = self.missed_photo(stamp, '候选帧已过期，继续观察')
+                return
+            result.update(decision_ms=round((now-stamp)*1000), motion_executed=False)
+            if result['interesting'] and auto.active and auto.mode == 'capture_only':
+                result.update(title='跟随镜头留念', reason='人物连续接近画面水平中心')
+            if result['interesting'] and not fast and (auto.allow_cues if auto.active else self.voice_cues):
+                result['cue'] = 'show_work' if showcase else 'look'
+            if stamp >= self.album_result_stamp:
+                self.album_result_stamp = stamp
+                self.last_analysis = result
             else:
-                result=await self.people.detect(jpeg,captured_at)
-            if result and self.auto.active and captured_at >= self.auto.started_at:
-                self.auto.latest_people = {**result, 'jpeg': jpeg}
-                self.auto.recent_people.append(self.auto.latest_people)
-                if self.auto.mode != 'spotlight' and self.auto.fast_group and empty_view(self.auto.recent_people, captured_at):
-                    self.auto.fast_group = None
-        except Exception:
-            if self.auto.active and captured_at >= self.auto.started_at:
-                self.auto.latest_people = {'captured_at': captured_at, 'error': 'local_detection_failed'}
-                self.auto.recent_people.append(self.auto.latest_people)
-                self.last_error='快速人物检测暂不可用，自动机位调整保持停止'
-        finally:self.detect_busy=False
+                result['archive_only'] = True
+            recent = [item for item in self.frames if item[0] >= stamp-4]
+            if auto.active:
+                if result.get('archive_only') and auto.mode == 'mobile':
+                    return
+                if auto.accept_scene(result, (stamp, jpeg), recent) and fast:
+                    auto.fast_group = group
+            elif result['interesting'] and now-self.last_moment >= 30:
+                self.last_moment = now
+                self.spawn(self.save_album_moment(result['title'], result['reason'], post_seconds=4,
+                    analyzed=(stamp,jpeg), pre_frames=recent, capture=result['capture'], allow_native=not result.get('archive_only')))
+                if not result.get('archive_only') and result['cue'] in CUES and now-self.last_cue >= 120:
+                    self.last_cue = now
+                    self.spawn(self.speak(CUES[result['cue']], 'director', cue_deadline=session))
+        except (TimeoutError, ImportError, ValueError, RuntimeError, OSError) as exc:
+            if self.director_until == session and time.monotonic() < session:
+                self.last_analysis = self.missed_photo(stamp, '构图检测未完成，跳过本帧')
+                self.last_error = '构图检测：' + type(exc).__name__
+        finally:
+            if auto.strategy == 'guided':
+                self.album_vote_busy = False
 
     @staticmethod
     def capture_timestamp(monotonic_stamp):
         age = time.monotonic() - monotonic_stamp
         return round(time.time() - age, 3)
 
-    async def save_album_moment(self,title,reason,**kwargs):
+    async def save_album_moment(self,title,reason,*,allow_native=True,**kwargs):
         native = None
         if kwargs.get("capture") != "photo":
             duration = kwargs.get("post_seconds",0)
             self.album_until = max(self.album_until,time.monotonic()+duration)
             event = kwargs.get("analyzed")
-            if (event and time.monotonic()-event[0]<=8) or (event is None and self.frame and time.monotonic()-self.frame_at<=2):
+            if allow_native and ((event and time.monotonic()-event[0]<1) or (event is None and self.frame and time.monotonic()-self.frame_at<=2)):
                 try:
                     state = await self.bridge("state")
-                    if state.get("connected") and state.get("preview"):
+                    if state.get("connected") and state.get("preview") and (not event or time.monotonic()-event[0]<1):
                         native = self.auto.begin_native("auto:album",state.get("connection"),duration)
                 except (ValueError,TimeoutError,RuntimeError,aiohttp.ClientError):
                     pass
@@ -775,6 +1013,7 @@ class Hub:
         wants_video = 'clip.mp4' in outputs
         end = event_at + post_seconds
         if wants_video and post_seconds:
+            self.album_until = max(self.album_until, end + 1)
             delay = max(0, end - time.monotonic())
             if cutoff is None:
                 await asyncio.sleep(delay)
@@ -828,7 +1067,8 @@ class Hub:
 
     async def encode_preview_clip(self, path, frames, *, fixed_fps=None):
         fps = fixed_fps or max(1, min(8, (len(frames) - 1) / (frames[-1][0] - frames[0][0])))
-        process = await asyncio.create_subprocess_exec("/opt/homebrew/bin/ffmpeg", "-v", "error", "-y",
+        ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+        process = await asyncio.create_subprocess_exec(ffmpeg, "-v", "error", "-y",
             "-f", "image2pipe", "-framerate", str(fps), "-vcodec", "mjpeg", "-i", "pipe:0",
             "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-an", "-c:v", "libx264", "-preset", "veryfast",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path),
@@ -846,85 +1086,13 @@ class Hub:
                 await process.wait()
 
     async def director(self):
-        submitted_at = 0.
         while True:
-            fast = self.auto.active and self.auto.strategy == 'fast'
-            await asyncio.sleep(.5 if fast else 3)
-            now = time.monotonic()
-            if self.director_until <= now:
-                if self.frames:
-                    self.frames.clear()
-                    self.frame_bytes = 0
-                continue
-            if not self.frame or now - self.frame_at > 2 or self.frame_at <= submitted_at:
-                continue
-            if self.auto.active and self.auto.mode in ('yaw', 'spotlight','follow'):
-                continue
-            if self.auto.active and self.auto.mode in ('fixed', 'capture_only') and (self.auto.effect_task or now-self.auto.last_shot < 30):
-                continue
-            if self.auto.active and self.auto.mode == 'mobile':
-                plan = self.auto.scene
-                if (self.auto.effect_task or now < self.auto.policy.next_capture
-                        or (plan and plan.reframe and now-plan.frame[0] <= CAMERA_MOVE_MAX_AGE)):
-                    continue
-            deadline = self.director_until
-            jpeg, captured_at = self.frame, self.frame_at
-            submitted_at = captured_at
-            if self.auto.active and self.auto.strategy == 'fast':
-                centered = self.auto.mode == 'capture_only'
-                candidate = quick_moment(now, self.auto.recent_people, self.auto.fast_group, centered=centered)
-                if candidate:
-                    result, frame, box = candidate
-                    if centered:
-                        result.update(title='跟随镜头留念', reason='人物连续接近画面水平中心')
-                    pre_frames = [item for item in self.frames if item[0] >= frame[0]-4]
-                    if self.auto.accept_scene(result, frame, pre_frames):
-                        self.auto.fast_group = box
-                        self.last_analysis = result
-                continue
-            if (self.fast_vision_gate and self.auto.active
-                    and self.empty_scene_skips < 2 and empty_view(self.auto.recent_people, captured_at)):
-                self.empty_scene_skips += 1
-                self.last_analysis = {'capture': 'none', 'reason': '连续画面未检出人物，稍后由视觉模型复查',
-                                      'motion_executed': False, 'detector': 'macOS Vision'}
-                self.auto.accept_scene({'interesting': False}, (captured_at, jpeg), [])
-                continue
-            self.empty_scene_skips = 0
-            pre_frames = list(self.frames)
-            recent=[item for item in pre_frames if item[0]>=captured_at-2]
-            candidates = [(captured_at, jpeg)]
-            if recent and captured_at-recent[0][0] >= .6 and recent[0][1] != jpeg:
-                candidates.insert(0, recent[0])
-            pre_frames = [(stamp, image) for stamp, image in pre_frames if stamp >= candidates[0][0]-4]
-            window = SceneWindow(candidates[-1][0]+4, pre_frames, sum(len(image) for _, image in pre_frames))
-            self.scene_window = window
-            try:
-                analyze = (self.brain.family_activity if self.auto.active and self.auto.strategy == 'showcase'
-                           else self.brain.vision)
-                result = await analyze([image for _,image in candidates])
-                if self.director_until != deadline or deadline <= time.monotonic():
-                    continue
-                captured_at,jpeg=candidates[result.get('best_frame_index',0)]
-                result["frame_age_s"] = round(time.monotonic() - captured_at, 2)
-                result["motion_executed"] = False
-                self.last_analysis, self.last_error = result, ""
-                if self.auto.active:
-                    self.auto.accept_scene(result, (captured_at, jpeg), pre_frames)
-                    continue
-                if result["interesting"] and time.monotonic() - self.last_moment >= 30:
-                    # Save the analyzed frame, not an unrelated later frame.
-                    self.last_moment = time.monotonic()
-                    self.spawn(self.save_album_moment(result["title"], result["reason"], post_seconds=4,
-                        analyzed=(captured_at,jpeg),pre_frames=pre_frames,capture=result['capture']))
-                if self.voice_cues and result["cue"] in CUES and result["frame_age_s"] <= 3 and time.monotonic() - self.last_cue >= 120:
-                    self.last_cue = time.monotonic()
-                    self.spawn(self.speak(CUES[result["cue"]], "director", cue_deadline=deadline))
-            except Exception as exc:
-                if self.director_until == deadline:
-                    self.last_error = "本机视觉暂不可用：" + type(exc).__name__
-            finally:
-                if self.scene_window is window:
-                    self.scene_window = None
+            await asyncio.sleep(1)
+            if self.frames and max(self.director_until, self.album_until) <= time.monotonic():
+                self.observer_previous = self.album_vote = None
+                self.clear_showcase_votes()
+                self.frames.clear()
+                self.frame_bytes = 0
 
     def cue_audio_available(self):
         if self.question_lock.locked() or self.practice.take:
@@ -1029,7 +1197,22 @@ class Hub:
             if self.voice or not permit():
                 return
         profile = self.studio.persona
-        pcm = await speak_pcm(text, profile=profile) if profile != DEFAULT_PERSONA else await speak_pcm(text)
+        pcm = None
+        if (speak_pcm is _DEFAULT_SPEAK_PCM and self.dialogue.voice.worker_warm
+                and not self.dialogue.voice.lock.locked()
+                and (not self.dialogue.active or self.dialogue.phase in ("idle", "armed"))):
+            try:
+                self.dialogue.voice.profile = dict(profile)
+                stream = self.dialogue.voice.blocks(text.strip(), signoff=True)
+                rate = profile.get("rate", 1)
+                if rate != 1:
+                    stream = tempo_pcm(stream, rate)
+                async with aclosing(stream) as chunks:
+                    pcm = b"".join([chunk async for chunk in chunks])
+            except (OSError, ValueError, RuntimeError, TimeoutError):
+                pcm = None
+        if not pcm:
+            pcm = await speak_pcm(text, profile=profile) if profile != DEFAULT_PERSONA else await speak_pcm(text)
         if not await self.start_voice(owner, connection, permit=permit):
             return
         voice = self.voice
@@ -1064,11 +1247,32 @@ class Hub:
                                  stop_confirmed=voice["stop_confirmed"])
         return {"frames_sent": voice["sequence"], "stop_confirmed": voice["stop_confirmed"]}
 
+    async def remote_voice_action(self, owner, command):
+        allowed = ("stand", "fold", "forward", "backward", "turn_left", "turn_right",
+                   "jump", "preview_on", "preview_off", "photo", "look")
+        if command not in allowed:
+            raise ValueError("小方机不支持直接确认该动作")
+        if command == "jump" and not self.fresh_preview_frame():
+            raise ValueError("跳跃需要已确认的现场空间和实时画面")
+        state = await self.bridge("state")
+        control = state.get("control", {})
+        if control.get("armed") and control.get("owner") == owner:
+            await self.bridge("disarm", owner=owner)
+        result = await self.execute_voice_action(command)
+        if command in ("stand", "fold") and result.get("confirmed") is True:
+            message = "我站好啦。" if command == "stand" else "我收好啦。"
+        else:
+            message = result.get("message") or "动作指令已发送"
+        return {"ok": True, **result, "message": message}
+
     async def remote_question(self, owner, pcm, *, cloud=None):
         if self.question_lock.locked():
             raise ValueError("另一条语音问题正在处理")
         async with self.question_lock:
-            transcript=await transcribe_pcm(pcm)
+            if transcribe_pcm is _DEFAULT_TRANSCRIBE_PCM and self.dialogue.recognizer.enabled:
+                transcript = await self.dialogue.recognizer.transcribe(pcm)
+            else:
+                transcript = await transcribe_pcm(pcm)
             route, value = self.interaction_route(transcript)
             planned = None
             if route == "plan":
@@ -1077,10 +1281,11 @@ class Hub:
                 if planned is None:
                     route = "chat"
             if route == "action":
-                if value in ("stand", "fold", "cancel", "halt"):
+                if value in ("stand", "fold", "forward", "backward", "turn_left", "turn_right",
+                             "jump", "preview_on", "preview_off", "photo", "look", "cancel", "halt"):
                     return {"transcript": transcript, "suggestion": "halt" if value in ("cancel", "halt") else value}
-                return {"transcript": transcript, "reply": "请用小方机上的操作按钮或直接对小贝说。", "frames_sent": 0}
-            if route == "locate_only":
+                answer = "请直接对小贝说这条动作口令。"
+            elif route == "locate_only":
                 answer = await self.stationary_search(value, None)
             elif route == "pose_plan":
                 answer = "请直接对小贝说这组姿态和观察指令。"
@@ -1091,7 +1296,7 @@ class Hub:
                     return {"transcript": transcript, "reply": "", "frames_sent": 0}
                 answer = value
             elif route == "visual":
-                answer = await self.answer_visual_question(transcript)
+                answer = await self.answer_visual_question(transcript, open_for_voice=True)
             elif route == "household":
                 answer = (await self.household_answer(value, None))[0].text
             elif route == "hunt":
@@ -1125,10 +1330,10 @@ class Hub:
             return {"transcript":transcript,"reply":answer,"frames_sent":(playback or {}).get("frames_sent",0)}
 
     async def console_info(self):
-        async with aiohttp.ClientSession(trust_env=False) as client:
-            async with client.get(self.bridge_url + "/api/info", timeout=aiohttp.ClientTimeout(total=3)) as response:
-                response.raise_for_status()
-                return await response.json()
+        client = await self._loopback_session()
+        async with client.get(self.bridge_url + "/api/info", timeout=aiohttp.ClientTimeout(total=3)) as response:
+            response.raise_for_status()
+            return await response.json()
 
     async def listen_room(self, host, *, text=None):
         if not isinstance(host, str):
@@ -1274,6 +1479,8 @@ class Hub:
         if self.auto.active or self.auto.starting or self.practice.take:
             raise ValueError("请先结束正在进行的摄影")
         state = await self.bridge("state")
+        if self.guardian.active and action != "preview_on":
+            raise ValueError("家庭卫士正在巡检，请先结束巡检再执行该动作。")
         connection = state.get("connection")
         if not state.get("connected") or not connection:
             raise ValueError("Beni 的 SDK 控制连接还没建立")
@@ -1298,7 +1505,7 @@ class Hub:
                 frame = await self.wait_preview_frame(since=time.monotonic())
                 yaw = 0
                 if action == "look":
-                    reading = await self.people.detect(frame[1], frame[0])
+                    reading = await self.people.detect(frame[1], frame[0], wait=True)
                     faces = (reading or {}).get("faces", [])
                     if len(faces) != 1:
                         raise ValueError("画面里需要有一个清楚可辨的人脸")
@@ -1373,14 +1580,14 @@ class Hub:
         return (await self.find_household_item(member, name))["reply"]
 
     async def answer_intent_plan(self, text, pieces, member_id, *, voice, local_only, body=False):
-        async def complete(utterance):
-            async with asyncio.timeout(5):
-                return await self.brain.complete(
-                    [{"role": "system", "content": intent_plan.SYSTEM}, {"role": "user", "content": utterance}],
-                    model=self.voice_choice(), structured=intent_plan.SCHEMA)
+        from intent_review import clause
+
+        async def review(source):
+            return await clause(self.brain.worker, source, complete=self.brain.complete if self.brain.model != language_model() else None)
 
         try:
-            steps = await intent_plan.resolve(text, pieces, self.interaction_route, complete)
+            async with asyncio.timeout(45):
+                steps = await intent_plan.resolve(text, pieces, self.interaction_route, review_clause=review)
         except (TimeoutError, OSError, ValueError, RuntimeError, aiohttp.ClientError):
             steps = []
         if not steps:
@@ -1402,9 +1609,21 @@ class Hub:
                                         for s in steps))
         if other and not mode_with_status:
             if any(s.route in ("chat","fixed","plan") for s in steps):
+                if len(steps) == 1:
+                    if steps[0].route == "fixed" and isinstance(steps[0].value, str) and steps[0].value:
+                        return steps[0].value
+                    if (len(pieces) == 1 and steps[0].route == "plan"
+                            and not re.search(r"帮我|请你|麻烦你|巡[检逻]|看家|摄影|抓拍|日志", text)):
+                        return None
+                    return "刚才没听清你要我做什么，请换个清楚的说法再说一遍。"
+                known = [s.command for s in steps if s.route not in ("chat","fixed","plan")]
+                if known and all(s.route in ("action","fixed") for s in steps):
+                    return "我听到了「" + "」「".join(known) + "」，还有一句没听清。请一句一句分开说。"
                 return "这句话里还有一项没听清，请把要做的事分开说。"
             if any(s.route == "action" or (s.route == "skill" and s.value[0] in FEATURE_NAMES)
                    for s in other):
+                if len(steps) == 1:
+                    return f"刚才没听清口令，如果要执行，请直接说「{steps[0].command}」。"
                 return "我听到的是「" + "」，再「".join(s.command for s in steps) + "」。请单独说要执行的操作。"
             return "这几项里还有对象或地点没核对清楚，请分别说清楚要查什么。"
         answers = []
@@ -1564,6 +1783,7 @@ class Hub:
         last_member = child_id
         profile = self.studio.persona
         sdk_task = None
+        sdk_failed_turn = None
         hunt_listener = secrets.token_hex(12)
         if local_only or self.dialogue_local_only:
             cloud = None
@@ -1585,9 +1805,40 @@ class Hub:
                 return str(error) if isinstance(error, ValueError) else "Mac 没能通过控制台连接 Beni。"
 
         def connect_on_wake():
-            nonlocal sdk_task
+            nonlocal sdk_task, sdk_failed_turn
             if sdk_task is None or sdk_task.done():
+                sdk_failed_turn = None
                 sdk_task = self.spawn(connect_for_voice())
+
+        async def ensure_voice_sdk(*, required=True):
+            nonlocal sdk_task, sdk_failed_turn
+            if sdk_task is not None and not sdk_task.done():
+                reason = await asyncio.shield(sdk_task)
+                if reason:
+                    sdk_failed_turn = self.dialogue.turn_id
+            elif sdk_task is not None and sdk_task.done():
+                reason = await asyncio.shield(sdk_task)
+                if not reason:
+                    return
+                state = await self.bridge("state")
+                if state.get("connected"):
+                    sdk_task = None
+                    sdk_failed_turn = None
+                    return
+                if (wake_mode and sdk_failed_turn != self.dialogue.turn_id
+                        and "冷却" not in reason and "SDP" not in reason):
+                    sdk_failed_turn = self.dialogue.turn_id
+                    sdk_task = self.spawn(connect_for_voice())
+                    reason = await asyncio.shield(sdk_task)
+                    if not reason:
+                        return
+                if required and not (await self.bridge("state")).get("connected"):
+                    raise ValueError(reason)
+                return
+            if sdk_task is not None and required:
+                reason = await asyncio.shield(sdk_task)
+                if reason and not (await self.bridge("state")).get("connected"):
+                    raise ValueError(reason)
 
         def reset_context():
             if self.hunt.offer_to == (hunt_listener, last_member):
@@ -1609,6 +1860,10 @@ class Hub:
                 reset_context()
             last_member = member_id
             route, value = local_route(text)
+            if repeats_recent_poem(text):
+                poem = await asyncio.to_thread(recent_public_poem, self.activity)
+                if poem:
+                    route, value = "skill", ("social", poem)
             capability = None
             if route == "action":
                 capability = value
@@ -1627,8 +1882,7 @@ class Hub:
                 return f"I recognize you as {name}." if english else f"我认出你是{name}。"
             if route == "pose_plan":
                 self.dialogue.reply_provider = "local_tool"
-                if sdk_task:
-                    await asyncio.shield(sdk_task)
+                await ensure_voice_sdk(required=False)
                 return await self.pose_sequence(value)
             if route == "locate_only":
                 self.dialogue.reply_provider = "local_scene"
@@ -1649,9 +1903,7 @@ class Hub:
                     return (await self.execute_voice_action(action))["message"]
                 voice_epoch = self.dialogue.command_captured_ns or time.monotonic_ns()
                 try:
-                    if sdk_task and (reason := await asyncio.shield(sdk_task)):
-                        if not (await self.bridge("state")).get("connected"):
-                            raise ValueError(reason)
+                    await ensure_voice_sdk(required=True)
                     result = await self.execute_voice_action(action, voice_epoch=voice_epoch)
                 except (aiohttp.ClientError, TimeoutError, OSError, RuntimeError, ValueError) as error:
                     self.activity.record("motion", "voice_command", "voice", "failed", action=action,
@@ -1673,6 +1925,9 @@ class Hub:
                 if sdk_task and not sdk_task.done():
                     with suppress(TimeoutError):
                         await asyncio.wait_for(asyncio.shield(sdk_task), 6)
+                elif sdk_task and sdk_task.done():
+                    with suppress(Exception):
+                        await ensure_voice_sdk(required=False)
                 return await self.answer_visual_question(value, open_for_voice=True)
             if route == "household":
                 handled, _ = await self.household_answer(value, member_id)
@@ -1686,6 +1941,19 @@ class Hub:
                 return handled.text
             if not recent and len(re.sub(r"[^\w]", "", text)) <= 2:
                 return None
+            unaddressed = bool(wake_mode and not self.dialogue.turn_addressed)
+            if unaddressed:
+                since_spoken = ((self.dialogue.turn_captured_at - self.dialogue.last_spoken_at)
+                                if self.dialogue.turn_captured_at and self.dialogue.last_spoken_at else 999.0)
+                bystander = side_talk_reason(
+                    text, name=profile["name"], route="chat",
+                    recent_reply=self.dialogue.last_spoken, since_reply_s=since_spoken,
+                )
+                if bystander:
+                    self.dialogue.side_talk_ignored = True
+                    self.activity.record("voice", "side_talk", "voice", "ignored",
+                                         reason=bystander, turn=self.dialogue.turn_id)
+                    return None
 
             member = self.member_context(self.store.child(member_id)) if member_id else {"name": "家人"}
             memories = self.store.memories(member_id, confirmed_only=True) if member_id else []
@@ -1695,13 +1963,26 @@ class Hub:
             direct = (arithmetic_answer(text) or pending_todo_reply(text, todos)
                       or (family_recall(text, memories) if member_id else None) or factual_recall(text, memories))
             if not direct and (stream or eligible_cloud(text)):
-                parts = stream_answer(member, memories, todos, text)
+                parts = stream_answer(member, memories, todos, text, unaddressed=unaddressed)
                 if stream:
                     return parts
                 async with aclosing(parts):
                     answer = "".join([part async for part in parts])
+                if not answer and self.dialogue.side_talk_ignored:
+                    return None
+            elif direct:
+                answer = direct
             else:
-                answer = direct or await self.brain.chat(member, memories, todos, list(recent), text)
+                self.brain.unaddressed_voice_turn = unaddressed
+                try:
+                    answer = await self.brain.chat(member, memories, todos, list(recent), text)
+                finally:
+                    self.brain.unaddressed_voice_turn = False
+                if unaddressed and is_side_talk_reply(answer):
+                    self.dialogue.side_talk_ignored = True
+                    self.activity.record("voice", "side_talk", "voice", "ignored",
+                                         reason="model_abstain", turn=self.dialogue.turn_id)
+                    return None
             remember_turn(text, answer, cloud_generated=self.dialogue.reply_provider == "cloud")
             return answer
 
@@ -1714,11 +1995,13 @@ class Hub:
                 cloud_recent.extend(messages)
 
         async def prepare_reply(text):
-            if local_route(text)[0] != "chat":
+            if repeats_recent_poem(text) or local_route(text)[0] != "chat":
                 return None
             direct = arithmetic_answer(text)
             if direct:
                 return direct
+            if wake_mode and not addresses_robot(text, profile["name"]):
+                return None
             # Drafting can read the anonymous conversation but cannot invoke cloud, tools, or identity lookup.
             if ((eligible_cloud(text) and cloud_first(text)) or child_id or last_member or self.store.identity_templates("voice")
                     or family_memory_question(text)
@@ -1747,28 +2030,54 @@ class Hub:
             last_member = member_id
             remember_turn(text, answer, cloud_generated=self.dialogue.reply_provider == "cloud")
 
-        async def stream_answer(member, memories, todos, text):
+        async def stream_answer(member, memories, todos, text, *, unaddressed=False):
             async def local_parts():
                 selected = self.voice_choice(voice_model)
                 for model in (selected, None) if selected != self.brain.model else (None,):
                     emitted = False
+                    started = time.monotonic()
+                    voice_kwargs = {"model": model}
+                    if getattr(self.brain.voice_stream, "__func__", None) is Brain.voice_stream:
+                        voice_kwargs["timings"] = self.dialogue.reply_timings_ms
+                    self.brain.unaddressed_voice_turn = unaddressed
                     try:
-                        async with aclosing(self.brain.voice_stream(member, memories, todos, list(recent), text, model=model)) as chunks:
-                            async for part in chunks:
-                                emitted |= bool(part.strip())
-                                yield part
+                        async with aclosing(self.brain.voice_stream(member, memories, todos, list(recent), text,
+                                                                    **voice_kwargs)) as chunks:
+                            if not unaddressed:
+                                async for part in chunks:
+                                    if not emitted and part.strip():
+                                        self.dialogue.reply_timings_ms["local_model_first_text_ms"] = round((time.monotonic() - started) * 1000)
+                                        emitted = True
+                                    yield part
+                            else:
+                                async with aclosing(sentences(chunks)) as clauses:
+                                    first = await anext(clauses, "")
+                                    if not first or is_side_talk_reply(first):
+                                        self.dialogue.side_talk_ignored = True
+                                        self.activity.record("voice", "side_talk", "voice", "ignored",
+                                                             reason="model_abstain", turn=self.dialogue.turn_id)
+                                        return
+                                    self.dialogue.reply_timings_ms["local_model_first_text_ms"] = round((time.monotonic() - started) * 1000)
+                                    emitted = True
+                                    yield first
+                                    async for clause in clauses:
+                                        yield clause
                         if emitted or not model:
                             return
                     except (aiohttp.ClientError, RuntimeError, TimeoutError, ValueError):
                         if not model or emitted:
                             raise
+                    finally:
+                        self.brain.unaddressed_voice_turn = False
 
             cloud_parts = None
-            if eligible_cloud(text):
+            if not unaddressed and eligible_cloud(text):
                 def cloud_parts():
                     return cloud.voice_stream(CLOUD_SYSTEM, text, history=list(cloud_recent))
             async with aclosing(adaptive_reply(text, local_parts, cloud_parts)) as chunks:
                 async for source, part in chunks:
+                    if self.dialogue.side_talk_ignored:
+                        return
                     self.dialogue.reply_provider = source
                     yield part
 
@@ -1789,6 +2098,7 @@ class Hub:
             reset_context=reset_context, recognize=self.identify_speaker if wake_mode else None,
             first_command_seconds=first_command_seconds, idle_seconds=idle_seconds,
             use_camera=True, locate_speaker=self.locate_speaker, prepare_reply=prepare_reply, commit_reply=commit_reply,
+            cloud_voice=getattr(cloud, "voice_tts", None) if cloud else None,
             profile=profile, on_wake=connect_on_wake if wake_mode else None,
             on_stop=self.stop_voice_operation, cached_wake=cached_wake,
             attention=self.dialogue_attention if cached_wake is not None else None)
@@ -1829,7 +2139,16 @@ class Hub:
             info = await self.console_info()
             if info.get("busy"):
                 # An existing SDK preview supplies frames without reopening the UCP camera.
-                return self.fresh_preview_frame()
+                frame = self.fresh_preview_frame()
+                if frame is not None:
+                    return frame
+                with suppress(Exception):
+                    state = await self.bridge("state")
+                    if state.get("connected") and state.get("preview") and not state.get("preview_pending"):
+                        since = time.monotonic() - 0.5
+                        self.voice_capture_until = max(self.voice_capture_until, time.monotonic() + min(max(timeout, 1.0), 3.0))
+                        return await self.wait_preview_frame(since=since, timeout=min(max(timeout, 0.5), 2.5))
+                return None
             if camera is None:
                 return None
             async with asyncio.timeout(timeout), self.voice_snapshot_lock:
@@ -1855,18 +2174,25 @@ class Hub:
     async def read_voice_snapshot(camera):
         reader, writer = camera
         requested = time.monotonic()
+        header_started = False
         try:
             async with asyncio.timeout(6):
                 writer.write(b"\x01")
                 await writer.drain()
-                captured, size = SNAPSHOT_HEADER.unpack(await reader.readexactly(SNAPSHOT_HEADER.size))
+                raw_header = await reader.readexactly(SNAPSHOT_HEADER.size)
+                header_started = True
+                captured, size = SNAPSHOT_HEADER.unpack(raw_header)
                 if not size:
                     return None
                 if not 4 <= size <= 950_000:
                     raise ValueError("机身快照帧长度无效")
                 jpeg = await reader.readexactly(size)
                 return (captured, jpeg) if requested <= captured <= time.monotonic() else None
-        except (OSError, ValueError, asyncio.IncompleteReadError, TimeoutError):
+        except TimeoutError:
+            if header_started or getattr(reader, "_buffer", b""):
+                writer.close()
+            return None
+        except (OSError, ValueError, asyncio.IncompleteReadError):
             # Once framing is uncertain, a later request cannot consume the old body.
             writer.close()
             return None
@@ -1934,14 +2260,20 @@ class Hub:
             frame = await self.voice_frame(camera, 7)
             if frame:
                 try:
-                    face_id = identity_match(face, await identity_embed("face", frame[1]), .55, .12)
-                    if face_id == candidate:
-                        if strong:
-                            self.guard_voice_verification = candidate, frame[0]
-                        return candidate, self.store.child(candidate)["name"]
-                    return None, ""
+                    if identity_embed is _DEFAULT_IDENTITY_EMBED:
+                        vectors = await identity_embed_faces(frame[1])
+                    else:
+                        vectors = [await identity_embed("face", frame[1])]
+                    if vectors:
+                        matched = {identity_match(face, vec, .55, .12) for vec in vectors}
+                        if candidate in matched:
+                            if strong:
+                                self.guard_voice_verification = candidate, frame[0]
+                            return candidate, self.store.child(candidate)["name"]
+                        return None, ""
                 except (ValueError, OSError, TimeoutError):
-                    return None, ""
+                    if identity_embed is not _DEFAULT_IDENTITY_EMBED:
+                        return None, ""
         if strong:
             return candidate, self.store.child(candidate)["name"]
         return None, ""
@@ -1952,6 +2284,7 @@ class Hub:
         await self.guardian.clawbot.close()
         await self.standby.close()
         await self.dialogue.stop()
+        await self.dialogue.close_voice()
         if self.practice.take:
             await self.practice.cancel(self.practice.take.owner)
         await self.auto.stop()
@@ -1961,7 +2294,10 @@ class Hub:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         await self.people.close()
+        await self.showcase_people.close()
         await self.guided.close()
+        if self._http is not None and not self._http.closed:
+            await self._http.close()
         self.store.close()
 
 
@@ -2025,6 +2361,21 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
             details["enabled"] = body["enabled"]
         hub.activity.record(category, route, source, "completed" if response.status < 400 else "failed", **details)
 
+    async def json_object(request, message="请求格式无效"):
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(
+                text=json.dumps({"error": "请求 JSON 格式无效"}, ensure_ascii=False),
+                content_type="application/json",
+            ) from None
+        if not isinstance(body, dict):
+            raise web.HTTPBadRequest(
+                text=json.dumps({"error": message}, ensure_ascii=False),
+                content_type="application/json",
+            )
+        return body
+
     @web.middleware
     async def guard(request, handler):
         if request.remote != "127.0.0.1" or not re.fullmatch(r"(127\.0\.0\.1|localhost)(:[0-9]{1,5})?", request.host):
@@ -2038,9 +2389,13 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
         started = time.monotonic()
         try:
             response = await handler(request)
+        except web.HTTPException as exc:
+            response = exc
         except (ValueError, TimeoutError, aiohttp.ClientError, RuntimeError) as exc:
             message = str(exc) if isinstance(exc, ValueError) else "本地服务暂不可用：" + type(exc).__name__
             response = web.json_response({"error": message[:250]}, status=409)
+        except (sqlite3.ProgrammingError, sqlite3.InterfaceError):
+            response = web.json_response({"error": "请求参数类型无效"}, status=400)
         except (OSError, sqlite3.Error):
             response = web.json_response({"error": "本机存储操作失败，请检查磁盘及家庭数据库后重试。"}, status=500)
         await audit_request(request, response, started)
@@ -2235,6 +2590,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
                 "frame_age_s": round(time.monotonic() - hub.frame_at, 2) if hub.frame else None,
                 "server_time_ms": time.time() * 1000,
                 "remote_photo_active": hub.remote_photo_active(owner),
+                "autophoto_active": bool(hub.auto.active or hub.auto.starting),
                 **({"hunt": shared} if (shared := hub.hunt.remote_status(owner.removeprefix("remote:"))) else {}),
             })
         reading = hub.scene_context
@@ -2265,7 +2621,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def autophoto(request):
         parent(request)
-        body=await request.json()
+        body=await json_object(request)
         if body.get('enabled') is True:
             await hub.auto.start(voice_cues=body.get('voice_cues') is True,
                 mode=body.get('mode','mobile'), native_clip=body.get('native_clip',body.get('mode')=='fixed') is True,
@@ -2294,7 +2650,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def expression(request):
         parent(request)
-        body=await request.json()
+        body=await json_object(request)
         preset=body.get("preset")
         if not isinstance(preset,str) or preset not in ("welcome","celebrate","calm","curious","off"):
             raise ValueError("请选择支持的灯光表情")
@@ -2309,9 +2665,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
         parent(request)
         city = hub.live_info.city()
         if request.method == "POST":
-            body = await request.json()
-            if not isinstance(body, dict):
-                raise ValueError("请填城市名")
+            body = await json_object(request, "请填城市名")
             city = hub.live_info.set_city(body.get("weather_city"))
         return web.json_response({"weather_city": city})
 
@@ -2321,9 +2675,9 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
         section = request.match_info["section"]
         if section not in ("models", "persona", "skills", "navigation", "guardian", "notifications", "cloud-defaults"):
             raise web.HTTPNotFound()
-        body = await request.json() if request.method == "POST" else None
-        if request.method == "POST" and not isinstance(body, dict):
-            raise ValueError("设置格式无效")
+        body = await json_object(request, "设置格式无效") if request.method == "POST" else None
+        if request.method == "POST":
+            hub.data_manager.require_unlock()
         if section == "cloud-defaults":
             from private_config import read_document, locked_update
             config = read_document(hub.studio.private_path).get("cloud_defaults", {})
@@ -2366,12 +2720,15 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
                            if setting[key] and setting[key] != hub.studio.models[key]}
                 if changed:
                     try:
-                        available = {row["name"] for row in await hub.brain.installed_models()}
+                        available = {row["name"] for row in await hub.brain.installed_models(include_vision=True) if row.get("vision") is True}
                     except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
                         raise ValueError("暂时无法核对本机模型，请等 Ollama 就绪后再切换。") from None
                     if any(not Brain.model_in_inventory(name, available) for name in changed):
-                        raise ValueError("请选择 Mac 已安装的本地模型。")
+                        raise ValueError("请选择 Mac 已安装并支持图片输入的本地模型。")
                 updated = None if force_local else hub.studio.cloud_agent(setting, original_cloud)
+                next_model = setting["local"] or hub.base_models[0] or hub.base_models[1] or language_model()
+                if next_model != hub.brain.model:
+                    await hub.brain.release_local_model()
                 hub.studio.save("models", setting)
                 old, cloud_agent = cloud_agent, updated
                 cloud_config_error = config_error if setting["provider"] == "existing" else ""
@@ -2389,8 +2746,9 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
                 external = {"provider": cloud_agent.provider, "text": cloud_agent.model,
                             "voice": cloud_agent.voice_model}
             return web.json_response({"settings": options, "has_key": bool(models["api_key"]), "installed": inventory,
-                "defaults": {"local": hub.base_models[0] or language_model(), "vision": hub.base_models[1] or language_model(),
-                             "voice": hub.default_voice_model or hub.brain.model},
+                "defaults": dict.fromkeys(("local", "vision", "voice"), hub.base_models[0] or hub.base_models[1] or language_model()),
+                "shared_model_warm": (hub.brain.worker.warm(hub.brain.model)
+                                      if hub.brain.model == language_model() else None),
                 "effective_local": hub.brain.model, "effective_vision": hub.brain.vision_model,
                 "effective_voice": hub.voice_choice(), "scene_model": hub.brain.scene_model, "keepsake_model": hub.brain.keepsake_model,
                 "external": external, "inherited_provider": getattr(original_cloud, "provider", None),
@@ -2443,7 +2801,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def scene_feedback(request):
         parent(request)
-        body = await request.json()
+        body = await json_object(request)
         review = scene_review(body.get("id"))
         if not review:
             raise ValueError("这张分析图已更新，请重新选择场景")
@@ -2453,8 +2811,11 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def connection(request):
         parent(request)
-        body=await request.json()
+        body=await json_object(request)
         action=body.get('action')
+        if action == 'wake_standby':
+            hub.standby.wake_now()
+            return web.json_response({"ok": True})
         if action not in ('connect','disconnect'):raise ValueError('连接操作无效')
         if action=='disconnect':await hub.auto.stop()
         return web.json_response(await hub.media(action,{'mode':'original'}))
@@ -2468,7 +2829,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
         return web.json_response({"code": hub.begin_pairing(), "expires_in": 180})
 
     async def pair(request):
-        body = await request.json()
+        body = await json_object(request)
         peer = request.remote
         gateway_peer = request.headers.get("X-Beni-Gateway-Peer")
         if gateway_peer is not None:
@@ -2484,9 +2845,10 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
     async def clients(request):
         parent(request)
         if request.method == "POST":
-            body=await request.json()
+            hub.data_manager.require_unlock()
+            body=await json_object(request)
             cid=body.get("client_id")
-            if cid not in hub.clients.values():
+            if not isinstance(cid, str) or cid not in hub.clients.values():
                 raise ValueError("找不到已配对设备")
             await hub.revoke_client(cid)
         return web.json_response({"clients":sorted(set(hub.clients.values()))})
@@ -2496,17 +2858,17 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
         manager = hub.data_manager
         extra = {}
         if request.method == "POST":
-            body = await request.json()
+            body = await json_object(request)
             action = body.get("action")
             if action == "unlock":
-                return web.json_response({"lock": manager.unlock(body.get("pin"))})
+                return web.json_response({"lock": await asyncio.to_thread(manager.unlock, body.get("pin"))})
             if action == "lock":
                 manager.lock_now()
                 return web.json_response({"lock": manager.lock_state()})
             if action == "set_lock":
-                return web.json_response({"lock": manager.set_lock(body.get("pin"), current=body.get("current"))})
+                return web.json_response({"lock": await asyncio.to_thread(manager.set_lock, body.get("pin"), current=body.get("current"))})
             if action == "clear_lock":
-                return web.json_response({"lock": manager.clear_lock(body.get("pin"))})
+                return web.json_response({"lock": await asyncio.to_thread(manager.clear_lock, body.get("pin"))})
             manager.require_unlock()
             if action == "retention":
                 manager.set_retention(body.get("values"))
@@ -2528,10 +2890,14 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
     async def children(request):
         parent(request)
         if request.method == "POST":
-            body = await request.json()
+            hub.data_manager.require_unlock()
+            body = await json_object(request)
             if body.get("action") == "add_adult":
                 member = hub.store.add_adult(body.get("name"))
                 return web.json_response({"id": member})
+            if body.get("action") in ("delete", "delete_adult"):
+                hub.store.delete_adult(body.get("child_id"))
+                return web.json_response({"ok": True, "children": hub.store.children()})
             hub.store.rename(body.get("child_id"), body.get("name"))
         return web.json_response({"children": hub.store.children()})
 
@@ -2539,7 +2905,8 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
         parent(request)
         child_id = request.match_info["child_id"]
         if request.method == "POST":
-            body = await request.json()
+            hub.data_manager.require_unlock()
+            body = await json_object(request)
             if body.get("action") == "profile":
                 hub.store.set_member_profile(child_id, body.get("profile"))
             elif body.get("action") == "edit":
@@ -2555,7 +2922,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def todo(request):
         parent(request)
-        body = await request.json()
+        body = await json_object(request)
         child = request.match_info["child_id"]
         if body.get("done"):
             hub.store.complete_todo(child, body.get("id"))
@@ -2583,9 +2950,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
             return web.json_response({"items":hub.store.household_items(child),"points":hub.store.household_points(),
                 "landmarks":[{"id":tag,"name":name} for tag,name in LANDMARKS.items()],
                 "calibration":hub.store.landmark_calibration(),"hunt":hub.hunt.status()})
-        body = await request.json()
-        if not isinstance(body,dict):
-            raise ValueError("家庭操作格式不正确")
+        body = await json_object(request, "家庭操作格式不正确")
         child = body.get("child_id")
         action = body.get("action")
         if action in ("locate", "record") or (action == "add_item" and body.get("shared") is not True):
@@ -2676,7 +3041,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def remote_hunt_confirm(request):
         client = hub.remote_identity(request)
-        body = await request.json()
+        body = await json_object(request)
         await hub.hunt.decide(True, remote_client=client, offer=body.get("offer"))
         return web.json_response({"ok":True})
 
@@ -2699,7 +3064,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def chat(request):
         parent(request)
-        body = await request.json()
+        body = await json_object(request)
         text, cid = body.get("text"), body.get("child_id")
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 1000:
             raise ValueError("请输入 1–1000 个字")
@@ -2772,7 +3137,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
         parent(request)
         if hub.auto.active or hub.auto.starting:
             raise ValueError('请先结束自动摄影再使用观察测试')
-        body = await request.json()
+        body = await json_object(request)
         enabled = body.get("enabled")
         if type(enabled) is not bool:
             raise ValueError("拍摄开关必须是布尔值")
@@ -2792,8 +3157,12 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
         parent(request)
         if hub.feed_status()["need_frames"]:
             age_ms = int(request.headers.get('X-Frame-Age-Ms', '0'))
+            received_at = time.monotonic()
             if 0 <= age_ms <= 250:
-                hub.add_frame(await request.read(), age_ms / 1000)
+                jpeg = await request.read()
+                age = time.monotonic() - received_at + age_ms / 1000
+                if age <= .25:
+                    hub.add_frame(jpeg, age)
         return web.json_response({"ok": True})
 
     async def frame_out(request):
@@ -2860,8 +3229,8 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def record_members(request):
         parent(request)
-        body = await request.json()
-        entry_id = body.get("id") if isinstance(body, dict) else None
+        body = await json_object(request, "家庭记录编号无效")
+        entry_id = body.get("id")
         if not isinstance(entry_id, str) or not re.fullmatch(r"[0-9a-f]{32}", entry_id):
             raise ValueError("家庭记录编号无效")
         return web.json_response({"members": hub.store.set_record_members(entry_id, body.get("members"))})
@@ -2869,7 +3238,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def journal_observation(request):
         parent(request)
-        enabled = (await request.json()).get("enabled")
+        enabled = (await json_object(request)).get("enabled")
         if type(enabled) is not bool:
             raise ValueError("请选择开始或结束日志观察")
         return web.json_response(await hub.set_journal_observation(enabled))
@@ -2897,18 +3266,29 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def command(request):
         owner = "remote:" + hub.remote_identity(request)
-        body = await request.json()
+        body = await json_object(request)
         action = body.get("action")
         if action == "autophoto":
-            return web.json_response(await hub.remote_photo(owner,body.get("enabled")))
+            return web.json_response(await hub.remote_photo(owner, body.get("enabled"),
+                                                            stop_any=body.get("stop_any") is True))
+        if action == "voice_action":
+            if body.get("confirmed") is not True:
+                raise ValueError("请在小方机弹窗中确认后再执行动作")
+            return web.json_response(await hub.remote_voice_action(owner, body.get("command")))
         if action not in ("arm", "disarm", "input", "pose", "halt", "preview", "photo", "jump"):
             raise ValueError("不支持的遥控操作")
         if action == "jump" and (body.get("confirmed") is not True or not hub.fresh_preview_frame()):
             raise ValueError("跳跃需要已确认的现场空间和实时画面")
-        if action=='halt' and (hub.auto.active or hub.auto.starting):
-            result=await hub.bridge('halt',owner=owner)
-            hub.spawn(hub.auto.stop())
-            return web.json_response(result)
+        if action == 'halt':
+            try:
+                return web.json_response(await hub.bridge('halt', owner=owner))
+            finally:
+                if hub.auto.active or hub.auto.starting:
+                    hub.spawn(hub.auto.stop())
+                if hub.hunt.busy:
+                    hub.spawn(hub.hunt.stop())
+                if hub.guardian.active:
+                    hub.spawn(hub.guardian.stop())
         if action=='arm' and (hub.auto.active or hub.auto.starting):await hub.auto.stop()
         if action == "preview" and body.get("enabled") is True:
             hub.viewer_until = time.monotonic() + 3
@@ -2954,20 +3334,26 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
             info = await hub.console_info()
             if info.get("busy") or hub.auto.active or hub.auto.starting:
                 raise ValueError("请先断开 Mac 控制台的 SDK 会话，再让 Beni 录制分享")
+            try:
+                host = ipaddress.IPv4Address(info.get("ip"))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("控制台未配置 Beni 的局域网地址") from exc
+            if not host.is_private or host.is_loopback or host.is_unspecified or host.is_multicast:
+                raise ValueError("控制台未配置 Beni 的局域网地址")
             async with hub.standby.borrow():
                 if hub.room_mic_lock.locked() or hub.voice or hub.voice_lock.locked():
                     raise ValueError("机身音频正被其他功能使用")
-                return web.json_response(await hub.practice.start(owner, str(ipaddress.IPv4Address(info.get("ip")))))
+                return web.json_response(await hub.practice.start(owner, str(host)))
         if action == "finish":
             if request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType(text="分享练习由 Beni 机身收音")
-            take_id = (await request.json()).get("id")
+            take_id = (await json_object(request)).get("id")
             result, samples, pcm = await hub.practice.finish(owner, take_id)
             task = hub.spawn(hub.practice.coach(owner, result, samples, pcm, hub.brain))
             task.add_done_callback(lambda _: hub.practice.pending_reviews.discard(take_id))
             return web.json_response(result)
         if action in ("cancel", "delete"):
-            take_id = (await request.json()).get("id")
+            take_id = (await json_object(request)).get("id")
             if not isinstance(take_id, str) or not re.fullmatch(r"[0-9a-f]{32}", take_id):
                 raise ValueError("无效的练习编号")
             if action == "cancel":
@@ -2976,7 +3362,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
                 hub.practice.forget(owner, take_id)
             return web.json_response({"ok": True})
         if action == "speak":
-            take_id = (await request.json()).get("id")
+            take_id = (await json_object(request)).get("id")
             take = hub.practice.latest(owner)
             if not take or take["id"] != take_id or take["feedback_state"] != "ready" or not take["feedback"]:
                 raise ValueError("这轮练习还没有可播报的建议")
@@ -2986,7 +3372,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def speak(request):
         parent(request)
-        body = await request.json()
+        body = await json_object(request)
         if "game_cue" in body:
             cue = body["game_cue"]
             if not isinstance(cue, str) or not re.fullmatch(r"[0-9a-f]{32}", cue):
@@ -3015,16 +3401,17 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
 
     async def listen_room(request):
         parent(request)
-        body = await request.json()
+        body = await json_object(request)
         return web.json_response(await hub.listen_room(body.get("host")))
 
     async def dialogue(request):
         parent(request)
         if request.method == "GET":
             return web.json_response(voice_status())
-        body = await request.json()
+        body = await json_object(request)
         if body.get("action") == "arm_wake" and hub.standby.enabled:
             hub.standby.paused = False
+            hub.standby.wake_now()
             return web.json_response(voice_status())
         if body.get("action") in ("start", "arm_wake"):
             wake_mode = body.get("action") == "arm_wake"
@@ -3038,10 +3425,16 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
             if model not in ("configured", "default", "gemma"):
                 raise ValueError("请选择有效的本地对话模型")
             voice_model = {"gemma": GEMMA_VOICE_MODEL, "default": hub.brain.model}.get(model)
+            if (not wake_mode and hub.standby.enabled and not hub.standby.paused
+                    and hub.dialogue.active and hub.dialogue.wake_mode
+                    and hub.dialogue.phase in ("armed", "checking_wake", "connecting")):
+                await hub.standby.pause()
             return web.json_response(await hub.start_dialogue(body.get("child_id"), wake_mode=wake_mode, cloud=cloud,
                 first_command_seconds=first_wait, idle_seconds=idle_wait, voice_model=voice_model, local_only=local_only))
         if body.get("action") == "stop":
-            if hub.standby.enabled:
+            if hub.dialogue.active and not hub.dialogue.wake_mode:
+                await hub.dialogue.stop()
+            elif hub.standby.enabled:
                 await hub.standby.pause()
             else:
                 await hub.dialogue.stop()
@@ -3056,7 +3449,8 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
                 "models": {kind: model_available(kind) for kind in templates},
                 "members": {member["id"]: {kind: len(samples.get(member["id"], []))
                             for kind, samples in templates.items()} for member in hub.store.children()}})
-        body = await request.json()
+        body = await json_object(request)
+        hub.data_manager.require_unlock()
         member = body.get("child_id")
         hub.store.child(member)
         if body.get("action") == "delete":
@@ -3172,6 +3566,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
             hub.standby.start(open_voice, hub.voice_available)
     async def cleanup(app):
         await hub.close()
+        await hub.brain.worker.close()
         if cloud_agent and hasattr(cloud_agent, "close_voice"):
             await cloud_agent.close_voice()
         hub.activity.record("service", "family", "family", "stopped")
@@ -3200,7 +3595,15 @@ if __name__ == "__main__":
             LOG.warning("%s，使用本机文字对话",cloud_config_error)
     async def configured_app():
         brain = Brain(model=args.model, vision_model=args.vision_model)
-        return create_app(args.data, brain, fast_vision_gate=args.fast_vision_gate, cloud_agent=cloud,
-                          cloud_config_error=cloud_config_error, force_local=args.local_chat)
+        app = create_app(args.data, brain, fast_vision_gate=args.fast_vision_gate, cloud_agent=cloud,
+                         cloud_config_error=cloud_config_error, force_local=args.local_chat)
+        async def warm_default(_app):
+            hub = app["hub"]
+            hub.dialogue.keep_voice_warm = True
+            hub.spawn(hub.dialogue.warm_voice())
+            if brain.model == language_model() and brain.worker.installed(brain.model):
+                hub.spawn(brain.worker.warm_up(brain.model))
+        app.on_startup.append(warm_default)
+        return app
 
     web.run_app(configured_app(), host="127.0.0.1", port=args.port, access_log=None)

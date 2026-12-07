@@ -11,8 +11,18 @@ import wave
 ROOT = Path(__file__).resolve().parent
 MODELS = ROOT / "data/biometrics"
 RUNTIME = ROOT / "data/ucp-venv/bin/python"
+CONSOLE_RUNTIME = ROOT.parent / "console/.venv/bin/python"
 DIMENSIONS = {"face": 128, "voice": 192}
 MODEL_FILES = {"face": ("yunet.onnx", "sface.onnx"), "voice": ("campplus.onnx",)}
+
+
+def _runtime_for(kind):
+    base = "face" if kind == "faces" else kind
+    if RUNTIME.is_file():
+        return RUNTIME
+    if base == "face" and CONSOLE_RUNTIME.is_file():
+        return CONSOLE_RUNTIME
+    return RUNTIME
 
 
 def match(templates, vector, minimum, margin):
@@ -49,20 +59,23 @@ def enrollment_pcm(data):
 
 
 def model_available(kind):
-    return RUNTIME.is_file() and all((MODELS / name).is_file() for name in MODEL_FILES[kind])
+    base = "face" if kind == "faces" else kind
+    return _runtime_for(base).is_file() and all((MODELS / name).is_file() for name in MODEL_FILES[base])
 
 
-async def embed(kind, data, sample_rate=48000):
-    if not model_available(kind):
+async def _run_biometric_worker(kind, data, sample_rate=48000):
+    base = "face" if kind == "faces" else kind
+    if not model_available(base):
         raise ValueError("Mac 尚未安装本机身份识别模型")
-    process = await asyncio.create_subprocess_exec(str(RUNTIME), __file__, kind, str(sample_rate),
+    runtime = _runtime_for(kind)
+    process = await asyncio.create_subprocess_exec(str(runtime), __file__, kind, str(sample_rate),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
         output, _ = await asyncio.wait_for(process.communicate(data), 5)
         result = json.loads(output)
         if process.returncode or "error" in result:
             raise ValueError(result.get("error", "本机身份识别失败"))
-        return normalized(result["vector"], kind)
+        return result
     finally:
         if process.returncode is None:
             try:
@@ -72,7 +85,17 @@ async def embed(kind, data, sample_rate=48000):
             await process.wait()
 
 
-def face_features(data):
+async def embed(kind, data, sample_rate=48000):
+    result = await _run_biometric_worker(kind, data, sample_rate)
+    return normalized(result["vector"], kind)
+
+
+async def embed_faces(data):
+    result = await _run_biometric_worker("faces", data)
+    return [normalized(vec, "face") for vec in result.get("vectors", [])]
+
+
+def _decode_face_image(data):
     import cv2
     import numpy as np
 
@@ -83,6 +106,13 @@ def face_features(data):
     if max(height, width) > 960:
         scale = 960 / max(height, width)
         image = cv2.resize(image, (round(width * scale), round(height * scale)), interpolation=cv2.INTER_AREA)
+    return image
+
+
+def face_features(data):
+    import cv2
+
+    image = _decode_face_image(data)
     height, width = image.shape[:2]
     detector = cv2.FaceDetectorYN.create(str(MODELS / "yunet.onnx"), "", (width, height), 0.86)
     _, faces = detector.detect(image)
@@ -90,6 +120,22 @@ def face_features(data):
         raise ValueError("画面需要有且只有一张清晰、正面的人脸")
     model = cv2.FaceRecognizerSF.create(str(MODELS / "sface.onnx"), "")
     return model.feature(model.alignCrop(image, faces[0])).reshape(-1).tolist()
+
+
+def multi_face_features(data):
+    import cv2
+
+    image = _decode_face_image(data)
+    height, width = image.shape[:2]
+    detector = cv2.FaceDetectorYN.create(str(MODELS / "yunet.onnx"), "", (width, height), 0.82)
+    _, faces = detector.detect(image)
+    if faces is None or len(faces) == 0:
+        return []
+    valid = sorted((face for face in faces if min(face[2:4]) >= 48), key=lambda f: float(f[2] * f[3]), reverse=True)[:6]
+    if not valid:
+        return []
+    model = cv2.FaceRecognizerSF.create(str(MODELS / "sface.onnx"), "")
+    return [model.feature(model.alignCrop(image, face)).reshape(-1).tolist() for face in valid]
 
 
 def voice_features(data, rate):
@@ -120,8 +166,12 @@ if __name__ == "__main__":
         data = sys.stdin.buffer.read(900_001)
         if not 0 < len(data) <= 900_000:
             raise ValueError("身份样本大小超限")
-        vector = face_features(data) if kind == "face" else voice_features(data, rate)
-        print(json.dumps({"vector": normalized(vector, kind)}))
+        if kind == "faces":
+            vectors = [normalized(vec, "face") for vec in multi_face_features(data)]
+            print(json.dumps({"vectors": vectors}))
+        else:
+            vector = face_features(data) if kind == "face" else voice_features(data, rate)
+            print(json.dumps({"vector": normalized(vector, kind)}))
     except ValueError as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False))
         sys.exit(1)

@@ -14,11 +14,12 @@ import time
 import aiohttp
 from aiohttp import web
 
-from control import DESKTOP_TURN_POWERS, MANEUVERS, VOICE_DRIVE_POWER, StopFrameResult, checked_input, motion_power_safe, neutral_axes
+from control import DESKTOP_TURN_POWERS, MANEUVERS, VOICE_DRIVE_POWER, VOICE_GIMBAL_OWNER, StopFrameResult, checked_input, motion_power_safe, neutral_axes
 from protocol import SCHEMAS
 from parameters import prepare_limits, restore_limits
 from gimbal_pitch import pitch_profile
 from spotlight import FOLLOW_MAX_SPEED_CM_S, current_tracking, require_follow_conditions, wait_stopped
+from standstill import ATTITUDE_LIMIT_TENTH_DEG, WINDOW_S, MAX_GAP_S
 
 EXPRESSION_COLORS = {"welcome": 0xFF904000, "celebrate": 0x28C19100,
                      "curious": 0x416DC000, "calm": 0x36675400, "off": 0}
@@ -60,14 +61,15 @@ async def audio_stop(observer, owner, voice_id):
         return True
 
 
-def check_voice_pulse(observer, action):
-    if reason := observer.gate(active=True):
+def check_voice_pulse(observer, action, *, navigation_confirmed=False):
+    if reason := observer.gate(active=True, **({"confirmed_manual_unplugged": True} if navigation_confirmed else {})):
         raise ValueError(reason)
     tracking = observer.latest.get("Tracking", {})
     if (not 0 <= time.time() - tracking.get("received_at", 0) <= 2
             or tracking.get("data", {}).get("status") != 0):
         raise ValueError("暂时无法确认跟随已停用")
     if (not motion_power_safe(observer.latest["Pmu"]["data"].get("power_bits"))
+            and not (navigation_confirmed and observer.latest["Pmu"]["data"].get("power_bits") == 1)
             and not (observer.control_owner == "parent:voice" and getattr(observer, "manual_unplugged", False) is True
                      and observer.latest["Pmu"]["data"].get("power_bits") == 1)):
         raise ValueError("机身报告已接入外部电源")
@@ -99,6 +101,61 @@ async def wait_gimbal_stopped(observer, requested_at):
             await asyncio.sleep(.05)
 
 
+async def navigation_voice_dance(observer):
+    # A single past pitch excursion remains in the 1.25 s balance window
+    # after the body returns upright. Allow the pending utterance to observe
+    # one new full window without taking the navigation lease or sending RC.
+    epoch = observer.voice_motion_epoch
+    expires = time.monotonic() + WINDOW_S + MAX_GAP_S
+    while True:
+        fix = observer.navigation_fix or {}
+        if (observer.navigation_lock.locked() or observer.navigation_request is not None
+                or observer.stereo_drive_owner is not None or observer.stereo_probe_lock.locked()
+                or (fix.get("direction") and time.monotonic() - fix["observed_at"] <= HUNT_FRAME_TTL)):
+            raise ValueError("导航正在定位或准备行驶，请等待本步完成")
+        if (observer.closing or observer.control.armed or observer.arm_busy
+                or observer.control_owner != "desktop" or observer.spotlight.owner):
+            raise ValueError("当前已有控制端在使用 Beni")
+        motion = observer.body_motion.evaluate(time.monotonic())
+        robot = observer.latest.get("Robot", {}).get("data", {})
+        recovering = (motion["state"] == "unsafe"
+                      and motion.get("translation_state") in ("still", "balancing", "unsettled", "unknown")
+                      and all(type(robot.get(axis)) is int and abs(robot[axis]) <= ATTITUDE_LIMIT_TENTH_DEG
+                              for axis in ("pitch_angle", "roll_angle")))
+        if not recovering or time.monotonic() >= expires:
+            break
+        if (observer.gate(active=True, confirmed_manual_unplugged=observer.navigation_unplugged)
+                or not 0 <= time.time()-observer.latest["Robot"].get("received_at", 0) <= .25):
+            break
+        await asyncio.sleep(.05)
+        if observer.voice_motion_epoch != epoch or getattr(observer, "voice_revoked_epoch", 0) >= epoch:
+            raise ValueError("这条云台动作已取消")
+    async with observer.navigation_lock:
+        observer.control_owner = VOICE_GIMBAL_OWNER
+        try:
+            await observer.enable_control(image_yaw=True)
+            state = observer.control
+            for yaw in (.30, -.30):
+                if observer.control_owner != VOICE_GIMBAL_OWNER or not state.armed:
+                    raise ValueError("云台动作已取消")
+                await observer.pulse_image_yaw(yaw)
+                await asyncio.sleep(.60 if yaw > 0 else .20)
+            if observer.control_owner != VOICE_GIMBAL_OWNER or not state.armed:
+                raise ValueError("云台动作已中断")
+        finally:
+            if observer.control_owner == VOICE_GIMBAL_OWNER:
+                if observer.control.armed:
+                    if await observer.disable_control("语音云台舞蹈结束") is StopFrameResult.FAILED:
+                        raise ValueError("云台回中发送未确认")
+                else:
+                    observer.control_owner = "desktop"
+        try:
+            await wait_gimbal_stopped(observer, time.time())
+        except TimeoutError:
+            raise ValueError("云台已松杆，还没确认停稳") from None
+    return {"requested": True, "stop_confirmed": True, "stop_scope": "gimbal", "message": ""}
+
+
 async def voice_motion(observer, command, *, approach_target=None):
     owner = "parent:voice"
     action = command.get("command")
@@ -118,7 +175,7 @@ async def voice_motion(observer, command, *, approach_target=None):
             if not await observer.spotlight.stop(owner):
                 raise ValueError(observer.spotlight.error)
             return {"message": "我停下啦。"}
-        if observer.control_owner == owner:
+        if observer.control_owner in (owner, VOICE_GIMBAL_OWNER):
             released = await observer.disable_control("语音动作已取消")
             if released is StopFrameResult.NOT_REQUIRED:
                 return {"message": "已撤销语音动作，本次无需发送回中帧。"}
@@ -137,6 +194,8 @@ async def voice_motion(observer, command, *, approach_target=None):
                 or command["plan_revision"] != observer.operator_revision):
             raise ValueError("控制权已变化，语音计划已取消")
     observer.voice_motion_epoch = epoch
+    if action == "dance" and getattr(observer, "stereo", False) and observer.navigation:
+        return await navigation_voice_dance(observer)
     if action == "approach":
         return await voice_approach(observer, command)
     if action == "follow":
@@ -245,10 +304,18 @@ def voice_person(observer):
 
 
 def check_camera_front(observer, tolerance=80):
-    references = (getattr(observer, "hunt_front_reference", None), observer.camera_front_reference)
-    reference = max((ref for ref in references if ref), key=lambda ref: ref[1], default=None)
+    now = time.monotonic()
+    cur_rev = getattr(observer, "operator_revision", 0)
+    valid_refs = []
+    for ref in (getattr(observer, "hunt_front_reference", None), observer.camera_front_reference):
+        if not ref:
+            continue
+        ttl = 600 if len(ref) >= 3 and ref[2] == cur_rev else (0 if len(ref) >= 3 else 90)
+        if 0 <= now - ref[1] <= ttl:
+            valid_refs.append(ref)
+    reference = max(valid_refs, key=lambda ref: ref[1], default=None)
     angle = observer.latest["Robot"]["data"].get("gimbal_angle")
-    if not (reference and 0 <= time.monotonic() - reference[1] <= 90 and type(angle) is int
+    if not (reference and type(angle) is int
             and abs((angle - reference[0] + 1800) % 3600 - 1800) <= tolerance):
         raise ValueError("我还没确认镜头朝着机身正前方，先留在这里。")
 
@@ -256,6 +323,26 @@ def check_camera_front(observer, tolerance=80):
 def approach_clearance(robot):
     distance = robot.get("obstacle_dis")
     return type(distance) is int and 45 < distance < 65535
+
+
+def blocked_range_message(observer):
+    distance = observer.latest["Robot"]["data"].get("obstacle_dis")
+    if type(distance) is int and distance == 0:
+        reason = "机身测距原始值为 0 cm，前方净空未知"
+    elif type(distance) is int and 0 < distance <= 45:
+        reason = f"机身回报最近障碍距离 {distance} cm，未达到大于 45 cm 的通行条件"
+    else:
+        reason = "未收到有效的最近障碍距离"
+    snapshot = observer.latest.get("HmsSnapshot", {})
+    if (not getattr(observer, "faults_pending", False)
+            and 0 <= time.time() - snapshot.get("received_at", 0) <= 20):
+        alerts = [f"{fault['code']} {fault.get('description', '')}".strip()
+                  for fault in snapshot["data"].get("faults", [])
+                  if fault.get("code") in ("0xF0080001", "0xF0080002", "0xF0080003", "0xF0080004",
+                                           "0xF0080006", "0xF0080007")]
+        if alerts:
+            reason += "。当前避障相关故障：" + "、".join(alerts)
+    return reason
 
 
 def check_approach_front(observer, target, *, require_effective_avoidance=True):
@@ -267,12 +354,12 @@ def check_approach_front(observer, target, *, require_effective_avoidance=True):
     if person.get("id") != target or type(x) not in (int, float) or not .38 <= x <= .62:
         raise ValueError("我没确认你还在正前方，先留在这里。")
     if require_effective_avoidance and not approach_clearance(robot):
-        raise ValueError("我还没确认前方距离，先留在这里。")
+        raise ValueError(blocked_range_message(observer))
     if abs(robot.get("velocity", 999)) > FOLLOW_MAX_SPEED_CM_S:
         raise ValueError("机身速度超出靠近范围，已收回摇杆。")
 
 
-async def request_drive_avoidance(observer, owner, lease, check_ready):
+async def request_drive_avoidance(observer, owner, lease, check_ready, *, measure_only=False):
     """Request avoidance on neutral frames before allowing any body input."""
     state = observer.control
     requested_at = None
@@ -287,7 +374,8 @@ async def request_drive_avoidance(observer, owner, lease, check_ready):
                 robot = observer.latest["Robot"]
                 avoidance_confirmed = (requested_at is not None and scheduler["received_at"] > requested_at
                                        and bool(scheduler["data"]["obstacle_avoidance_flags"] & 2))
-                if avoidance_confirmed and robot["received_at"] > requested_at and approach_clearance(robot["data"]):
+                if (avoidance_confirmed and robot["received_at"] > requested_at
+                        and (measure_only or approach_clearance(robot["data"]))):
                     return
                 await observer.control_input({"lease": lease, "sequence": state.last_sequence + 1,
                                               "sent_at": time.time() * 1000, "axes": neutral_axes()})
@@ -299,7 +387,8 @@ async def request_drive_avoidance(observer, owner, lease, check_ready):
                 await asyncio.sleep(.04)
     except TimeoutError:
         if avoidance_confirmed:
-            raise ValueError("避障已开启，但还没有确认前方距离，我先留在这里。") from None
+            reason = blocked_range_message(observer)
+            raise ValueError(f"避障已开启，前方距离尚未确认：{reason}。") from None
         raise ValueError("已请求开启避障，机身还没确认生效，我先留在这里。") from None
 
 
@@ -350,7 +439,7 @@ async def confirm_hunt_front(observer, expected):
                     or observer.arm_busy or observer.control.armed or observer.control_owner != "desktop"
                     or observer.spotlight.owner or current_tracking(observer).get("status") != 0):
                 raise ValueError("请在实时预览开启、跟随和遥控关闭时核对镜头正前方")
-            if reason := observer.gate(require_manual=False, stand=True):
+            if reason := observer.gate(require_manual=False):
                 raise ValueError(reason)
             packet = observer.latest["Robot"]
             robot = packet["data"]
@@ -367,12 +456,14 @@ async def confirm_hunt_front(observer, expected):
                 break
             await asyncio.sleep(.045)
     front = (expected + round(median(robot_samples.values())) + 1800) % 3600 - 1800
-    observer.hunt_front_reference = (front, time.monotonic())
+    observer.hunt_front_reference = (front, time.monotonic(), getattr(observer, "operator_revision", 0))
     return {"confirmed": True, "front_tenth_deg": front, "samples": len(robot_samples)}
 
 
-def check_hunt_drive(observer, *, require_effective_avoidance=True, landmark=False):
-    check_voice_pulse(observer, "forward")
+def check_hunt_drive(observer, *, require_effective_avoidance=True, landmark=False, stereo_cleared=False):
+    confirmed = (not landmark and getattr(observer, "navigation", False)
+                 and getattr(observer, "navigation_unplugged", False) and not observer.closing)
+    check_voice_pulse(observer, "forward", navigation_confirmed=confirmed)
     try:
         if landmark or not getattr(observer,"navigation",False):
             check_camera_front(observer, 20 if landmark else 80)
@@ -380,12 +471,15 @@ def check_hunt_drive(observer, *, require_effective_avoidance=True, landmark=Fal
         raise ValueError("请在机身停稳时将镜头对正底盘，再点寻物面板的「校验朝向」。") from None
     if not observer.preview or observer.preview_pending is not None:
         raise ValueError("寻物预览已经关闭")
-    require_follow_conditions(observer, require_effective_avoidance=require_effective_avoidance)
+    require_follow_conditions(observer, require_effective_avoidance=require_effective_avoidance,
+                            navigation_confirmed=confirmed)
     robot = observer.latest["Robot"]["data"]
     distance = robot.get("obstacle_dis")
     known_near = type(distance) is int and 0 < distance <= 45
-    if known_near or (require_effective_avoidance and not approach_clearance(robot)):
-        raise ValueError("前方距离读数无效或障碍过近，暂不能导航")
+    zero_covered_by_stereo = (stereo_cleared and not landmark and getattr(observer, "navigation", False)
+                              and type(distance) is int and distance == 0)
+    if known_near or (require_effective_avoidance and not approach_clearance(robot) and not zero_covered_by_stereo):
+        raise ValueError(blocked_range_message(observer))
     if abs(robot.get("velocity", 999)) > FOLLOW_MAX_SPEED_CM_S:
         raise ValueError("机身速度超过展区导航范围")
 
@@ -394,19 +488,28 @@ class StereoFrameUnavailable(ValueError):
     """No current, synchronized stereo pair is available for localization."""
 
 
-async def navigation_frame(observer):
-    if observer.navigation_request is not None:
+async def navigation_frame(observer, *, for_map=False):
+    pending = observer.navigation_request
+    if pending is not None and (for_map or pending is not getattr(observer, "navigation_map_request", None)):
         raise ValueError("双目定位正在进行")
-    request = secrets.token_hex(8)
-    future = asyncio.get_running_loop().create_future()
-    observer.navigation_request = (request, future)
+    owns_request = pending is None
+    if owns_request:
+        pending = (secrets.token_hex(8), asyncio.get_running_loop().create_future())
+        observer.navigation_request = pending
+        if for_map:
+            observer.navigation_map_request = pending
+    request, future = pending
     try:
-        await observer.send("navigation_snapshot",request=request)
-        frame = await asyncio.wait_for(future,.8)
+        if owns_request:
+            await observer.send("navigation_snapshot", request=request)
+        frame = await asyncio.wait_for(future if owns_request else asyncio.shield(future), .8)
     except TimeoutError:
         raise StereoFrameUnavailable("等待双目帧超时，请检查第二条视频轨") from None
     finally:
-        observer.navigation_request = None
+        if owns_request:
+            observer.navigation_request = None
+            if for_map:
+                observer.navigation_map_request = None
     if observer.closing or not observer.preview or observer.preview_pending is not None:
         raise ValueError("双目预览已中断")
     if not isinstance(frame, dict) or not isinstance(frame.get("png"), str) or not frame["png"]:
@@ -418,7 +521,23 @@ async def navigation_frame(observer):
     left, right = map(int, timestamps)
     if abs(left - right) > 5_000_000:
         raise StereoFrameUnavailable("左右目曝光时间未对齐")
-    return frame, left
+    return frame, (left, right)
+
+
+def read_stereo_route(path, *, draft=False):
+    try:
+        from stereo_navigation import StereoRoute
+    except ImportError as exc:
+        if getattr(exc, "name", None) in ("cv2", "numpy"):
+            raise ValueError("本机控制台缺少 OpenCV 或 NumPy") from exc
+        raise ValueError(f"本机双目导航模块无法加载：{exc.name or 'stereo_navigation'}") from exc
+    try:
+        data = json.loads(path.read_bytes())
+        if not isinstance(data, dict) or (data.get("display_only") is True) != draft:
+            raise ValueError("请将家庭地图草图与运行路线分开保存")
+        return StereoRoute(data)
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise ValueError("双目路线地图无法读取，请检查本机地图与标定文件") from exc
 
 
 async def load_navigation_route(observer):
@@ -426,22 +545,34 @@ async def load_navigation_route(observer):
         path = Path(__file__).resolve().parent.parent / "family/data/stereo-route.json"
         if not path.is_file():
             raise ValueError("尚未建立本机双目路线地图")
-        try:
-            from stereo_navigation import StereoRoute
-        except ImportError as exc:
-            raise ValueError("本机控制台缺少 OpenCV 或 NumPy") from exc
-        try:
-            observer.navigation_route = await asyncio.to_thread(lambda: StereoRoute(json.loads(path.read_bytes())))
-        except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
-            raise ValueError("双目路线地图无法读取，请检查本机地图与标定文件") from exc
+        observer.navigation_route = await asyncio.to_thread(read_stereo_route, path)
     return observer.navigation_route
+
+
+async def load_map_route(observer):
+    root = Path(__file__).resolve().parent.parent / "family/data"
+    route = root / "stereo-route.json"
+    if observer is None and route.is_file():
+        return await asyncio.to_thread(read_stereo_route, route), False
+    if observer is not None and (observer.navigation_route is not None or route.is_file()):
+        return await load_navigation_route(observer), False
+    draft = root / "stereo-map-draft.json"
+    if not draft.is_file():
+        raise ValueError("尚未建立家庭地图")
+    if observer is None:
+        return await asyncio.to_thread(read_stereo_route, draft, draft=True), True
+    stamp = draft.stat().st_mtime_ns
+    cached = getattr(observer, "navigation_map_draft", None)
+    if not cached or cached[0] != stamp:
+        cached = (stamp, await asyncio.to_thread(read_stereo_route, draft, draft=True))
+        observer.navigation_map_draft = cached
+    return cached[1], True
 
 
 async def navigation_check(observer, stations, *, for_motion=False):
     if stations is not None and (not isinstance(stations, list) or not 1 <= len(stations) <= 6
                                  or any(type(station) is not int or not 31 <= station <= 42 for station in stations)):
         raise ValueError("请选择有效的地图观察点")
-    frame, _ = await navigation_frame(observer)
     route = await load_navigation_route(observer)
     available = [station for station in range(31, 43)
                  if type(index := route.stations.get(str(station))) is int and 0 <= index < len(route.refs)]
@@ -449,10 +580,58 @@ async def navigation_check(observer, stations, *, for_motion=False):
         raise ValueError("当前双目地图没有可用的观察点")
     if missing := [station for station in stations or [] if station not in available]:
         raise ValueError("当前双目地图没有这些观察点：" + "、".join(map(str, missing)))
-    await asyncio.to_thread(route.observe, -1, frame)
+    started = time.monotonic()
+    frame, _ = await navigation_frame(observer)
     if for_motion:
+        await asyncio.to_thread(route.map_position, frame)
+        if (time.monotonic() - started > .95 or observer.closing or not observer.preview
+                or observer.preview_pending is not None):
+            raise ValueError("双目定位已过期")
         check_hunt_drive(observer, require_effective_avoidance=False)
+    else:
+        await asyncio.to_thread(route.observe, -1, frame)
     return {"stations": available}
+
+
+def _stereo_sensor_hints(observer, exposure_ns):
+    batches = [batch for _, batch in getattr(observer, "navigation_sensor_history", ())
+               if isinstance(batch, dict)]
+    accel = None
+    best_gap = 150_000_000
+    for batch in reversed(batches[-12:]):
+        for sample in batch.get("body_imu", ()):
+            vec = sample.get("accel")
+            ts = sample.get("sample_ts_ns")
+            if (sample.get("online") == 1 and isinstance(vec, list) and len(vec) == 3
+                    and type(ts) in (int, str)):
+                try:
+                    gap = abs(int(ts) - exposure_ns)
+                except ValueError:
+                    continue
+                if gap <= best_gap:
+                    best_gap = gap
+                    accel = vec
+    prior_pose = None
+    radius_m, angle_deg = .45, 35.
+    prior_state = getattr(observer, "last_stereo_pose", None)
+    last_turn = None
+    cur_rev = getattr(observer, "operator_revision", 0)
+    if prior_state and prior_state[3] == cur_rev:
+        prev_ns, prev_pose, last_turn, _ = prior_state
+        dt_ns = exposure_ns - prev_ns
+        if 0 < dt_ns <= 2_500_000_000 and batches:
+            try:
+                from stereo_motion_prediction import MotionPrediction
+                step = MotionPrediction(batches).between(prev_ns, exposure_ns, max_prediction_ns=2_500_000_000)
+                if step is not None:
+                    dt_s = dt_ns / 1e9
+                    prior_pose = prev_pose @ step[0]
+                    radius_m = max(.45, .25 + .18 * dt_s)
+                    angle_deg = max(35., 20. + 25. * dt_s)
+            except Exception:
+                prior_pose = None
+    return dict(predicted_body_pose=prior_pose, radius_m=radius_m, angle_deg=angle_deg,
+                body_accel=accel, last_turn=last_turn)
 
 
 async def navigation_fix(observer, station):
@@ -462,16 +641,74 @@ async def navigation_fix(observer, station):
     route = await load_navigation_route(observer)
     start = time.monotonic()
     frame, exposure = await navigation_frame(observer)
-    if exposure <= observer.last_navigation_exposure:
+    if any(current <= previous for current, previous in zip(exposure, observer.last_navigation_exposures)):
         raise ValueError("双目帧没有更新")
-    observer.last_navigation_exposure = exposure
-    result = await asyncio.to_thread(route.locate,frame,station)
+    observer.last_navigation_exposures = exposure
+    is_real_stereo_route = type(route).__name__ == "StereoRoute" and type(route).__module__.endswith("stereo_navigation")
+    hints = _stereo_sensor_hints(observer, exposure[0]) if is_real_stereo_route else {}
+    result = await asyncio.to_thread(route.locate, frame, station, **hints)
     if time.monotonic()-start > .95 or observer.closing or not observer.preview or observer.preview_pending is not None:
         raise ValueError("双目定位已过期")
+    if is_real_stereo_route and getattr(route, "_last_body_pose", None) is not None:
+        prev_turn = hints.get("last_turn")
+        direction = result.get("direction")
+        turn_mem = direction if direction in ("left", "right") else (None if direction == "forward" else prev_turn)
+        observer.last_stereo_pose = (exposure[0], route._last_body_pose, turn_mem,
+                                     getattr(observer, "operator_revision", 0))
     # The browser only accepts presented frames under 200 ms old.
     result["observed_at"] = start-.2
+    if result.get("arrived") is True:
+        pending = {**result, "arrived": False, "direction": None, "pending": "standstill"}
+        if not navigation_stationary(observer, visual=True):
+            return pending
+        frames = [frame]
+        final_frame_at = start
+        for _ in range(3):
+            await asyncio.sleep(.16)
+            final_frame_at = time.monotonic()
+            next_frame, next_exposure = await navigation_frame(observer)
+            if any(current <= previous for current, previous in zip(next_exposure, observer.last_navigation_exposures)):
+                return pending
+            observer.last_navigation_exposures = next_exposure
+            frames.append(next_frame)
+        evidence = await asyncio.to_thread(route.stationary_evidence, frames)
+        final_fix = None
+        if evidence and evidence["stationary"]:
+            try:
+                final_hints = _stereo_sensor_hints(observer, observer.last_navigation_exposures[0]) if is_real_stereo_route else {}
+                final_fix = await asyncio.to_thread(route.locate, frames[-1], station, **final_hints)
+            except ValueError:
+                # A failed final fix never authorizes a correction pulse.
+                pass
+        if (time.monotonic() - start > 1.35 or observer.closing
+                or not observer.preview or observer.preview_pending is not None):
+            raise ValueError("双目停稳观测已过期")
+        if not evidence or not evidence["stationary"] or not navigation_stationary(observer, visual=True):
+            return {**pending, "stereo_stop": evidence}
+        if final_fix is None or final_fix.get("arrived") is not True:
+            return {**pending, "pending": "arrival_recheck", "stereo_stop": evidence}
+        result = {**final_fix, "observed_at": max(result["observed_at"], final_frame_at - .2)}
+        result["stereo_stop"] = evidence
     observer.navigation_fix = result
     return result
+
+
+def navigation_stationary(observer, *, visual=False):
+    packet = observer.latest.get("Robot", {})
+    robot = packet.get("data", {})
+    if not 0 <= time.time() - packet.get("received_at", 0) < 1 or robot.get("abnormal_flags"):
+        return False
+    if robot.get("robot_state") == 0:
+        return robot.get("velocity") == 0
+    if robot.get("robot_state") != 3:
+        return False
+    motion = observer.body_motion.evaluate(time.monotonic())
+    if motion["state"] in ("still", "balancing"):
+        return True
+    # The arrival caller also requires a bounded stereo displacement and yaw
+    # window, followed by a fresh fix inside the station. This is not a drive gate.
+    return (visual and motion.get("translation_state") in ("still", "balancing")
+            and motion.get("peak_roll_tenth_deg", float("inf")) <= ATTITUDE_LIMIT_TENTH_DEG)
 
 
 def landmark_fix(observer, station, reading):
@@ -485,15 +722,9 @@ def landmark_fix(observer, station, reading):
     # Reaching a marked area depends on camera-to-tag range. A side-facing label
     # remains valid evidence while the pan head is observing objects in the area.
     arrived = meters <= 1.2
-    if arrived:
-        packet = observer.latest["Robot"]
-        robot = packet["data"]
-        stationary = (robot.get("robot_state") == 0 and robot.get("velocity") == 0
-                      or robot.get("robot_state") == 3 and
-                      observer.body_motion.evaluate(time.monotonic())["state"] in ("still", "balancing"))
-        if not stationary or not 0 <= time.time() - packet.get("received_at", 0) < 1 or robot.get("abnormal_flags"):
-            return {"source":"main_landmark", "station":station, "observed_at":stamp,
-                    "arrived":False, "direction":None, "pending":"standstill"}
+    if arrived and not navigation_stationary(observer):
+        return {"source":"main_landmark", "station":station, "observed_at":stamp,
+                "arrived":False, "direction":None, "pending":"standstill"}
     direction = None
     if not arrived:
         check_camera_front(observer, 20)
@@ -521,6 +752,8 @@ async def hunt_pulse(observer, command):
     if observer.body_motion.evaluate(time.monotonic())["state"] not in ("still", "balancing"):
         raise ValueError("还没收到机身停稳的证据")
     landmark = False
+    stereo_cleared = False
+    fix = None
     if not yaw_only:
         if getattr(observer,"navigation",False) or getattr(observer,"landmark_navigation",False):
             fix = observer.navigation_fix
@@ -528,8 +761,14 @@ async def hunt_pulse(observer, command):
             if not fix or stamp != fix["observed_at"] or fix.get("direction") != direction:
                 raise ValueError("当前定位未许可此方向")
             landmark = fix.get("source") == "main_landmark"
+            stereo_cleared = bool(not landmark and getattr(observer, "navigation", False)
+                                  and fix.get("source") == "body_stereo"
+                                  and (fix.get("stereo_clearance") or {}).get("clear_corridor") is True)
         flags = observer.latest["Scheduler"]["data"].get("obstacle_avoidance_flags")
-        check_hunt_drive(observer, landmark=landmark, require_effective_avoidance=type(flags) is int and bool(flags & 2))
+        check_hunt_drive(observer, landmark=landmark, stereo_cleared=stereo_cleared,
+                         require_effective_avoidance=type(flags) is int and bool(flags & 2))
+    if not yaw_only and getattr(observer, "navigation", False) and fix and fix.get("source") == "body_stereo":
+        observer.stereo_drive_owner = owner
     observer.control_owner = owner
     motion_sent = False
     try:
@@ -548,8 +787,9 @@ async def hunt_pulse(observer, command):
             if not observer.latest["Scheduler"]["data"]["obstacle_avoidance_flags"] & 2:
                 def check_ready():
                     check_frame()
-                    check_hunt_drive(observer, landmark=landmark, require_effective_avoidance=False)
-                await request_drive_avoidance(observer, owner, lease, check_ready)
+                    check_hunt_drive(observer, landmark=landmark, stereo_cleared=stereo_cleared,
+                                     require_effective_avoidance=False)
+                await request_drive_avoidance(observer, owner, lease, check_ready, measure_only=stereo_cleared)
             axes = neutral_axes()
             axes["forward" if direction == "forward" else "turn"] = -1. if direction == "left" else 1.
             deadline = time.monotonic() + .40
@@ -557,7 +797,7 @@ async def hunt_pulse(observer, command):
                 check_frame()
                 if observer.control_owner != owner or not state.armed or state.lease != lease:
                     raise ValueError("寻物动作已取消")
-                check_hunt_drive(observer, landmark=landmark)
+                check_hunt_drive(observer, landmark=landmark, stereo_cleared=stereo_cleared)
                 motion_sent = True
                 await observer.control_input({"lease": lease, "sequence": state.last_sequence + 1,
                                              "sent_at": time.time() * 1000, "axes": axes})
@@ -565,6 +805,7 @@ async def hunt_pulse(observer, command):
         if observer.control_owner != owner or not state.armed or state.lease != lease:
             raise ValueError("机身控制已中断，未确认这次动作")
     finally:
+        observer.stereo_drive_owner = None
         if observer.control_owner == owner:
             if await observer.disable_control("寻物短动作结束，已释放控制") is StopFrameResult.FAILED:
                 raise ValueError("寻物动作已撤销，摇杆回中发送未确认")
@@ -616,6 +857,9 @@ async def dispatch(observer, command):
         return {"connected": True, "connection": getattr(observer, "bridge_connection", None),
                 "preview": observer.preview, "preview_pending": getattr(observer, "preview_pending", None) is not None,
                 "preview_reason": getattr(observer, "preview_reason", None),
+                "session_mode": ("navigation" if getattr(observer, "navigation", False)
+                                 else "stereo" if getattr(observer, "stereo", False) else "ordinary"),
+                "navigation_receiving_track": getattr(observer, "navigation_receiving_track", None),
                 "groups": observer.latest,
                 "body_motion":body_motion.evaluate(time.monotonic()) if body_motion else None,
                 "spotlight": {"active": bool(spotlight and spotlight.owner),
@@ -626,6 +870,8 @@ async def dispatch(observer, command):
                 "published_topics":dict(getattr(observer,"tx_counts",{})),
                 "control": {"armed": observer.control.armed, "owner": observer.control_owner,
                     "negotiating": bool(getattr(observer, "arm_busy", False)),
+                    "manual_unplugged": bool(getattr(observer, "manual_unplugged", False)),
+                    "navigation_unplugged": bool(getattr(observer, "navigation_unplugged", False)),
                     "operator_revision": getattr(observer, "operator_revision", 0),
                     "voice_revoked_epoch": getattr(observer, "voice_revoked_epoch", 0),
                     "reason": getattr(observer, "control_reason", ""),
@@ -639,20 +885,74 @@ async def dispatch(observer, command):
             raise ValueError("探测需要当前 SDK 会话")
         from sdk_tools import stereo_probe
         return await stereo_probe(observer)
+    if action == "navigation_snapshot":
+        if command.get("connection") != observer.bridge_connection:
+            raise ValueError("需要当前 SDK 会话")
+        if not getattr(observer, "navigation", False) or not observer.preview:
+            raise ValueError("请先开启机身双目导航预览")
+        # Frame requests serialize through navigation_request. The navigation
+        # lock is reserved for localization workflows that can own the chassis.
+        cursor = command.get("sensor_cursor")
+        if "sensor_cursor" in command and (type(cursor) is not int or cursor < 0):
+            raise ValueError("双目传感器读取位置无效")
+        try:
+            if observer.navigation_lock.locked():
+                raise StereoFrameUnavailable("双目定位正在进行")
+            frame, _ = await navigation_frame(observer)
+            response = {"frame": frame}
+        except StereoFrameUnavailable as exc:
+            if cursor is None:
+                raise
+            response = {"frame": None, "frame_error": str(exc)}
+        if cursor is not None:
+            history = observer.navigation_sensor_history
+            if history:
+                response["batches"] = [data for index, data in history if index > cursor]
+                response["sensor_cursor"] = history[-1][0]
+                response["dropped_sensor_batches"] = max(0, history[0][0] - cursor - 1) if cursor else 0
+        return response
+    if action == "navigation_map_position":
+        if command.get("connection") != observer.bridge_connection:
+            raise ValueError("需要当前 SDK 会话")
+        if not getattr(observer, "navigation", False) or not observer.preview:
+            raise ValueError("请先开启机身双目导航预览")
+        if observer.navigation_lock.locked() or observer.navigation_map_lock.locked():
+            raise ValueError("双目定位正在进行")
+        async with observer.navigation_map_lock:
+            route, draft = await load_map_route(observer)
+            if observer.navigation_lock.locked():
+                raise ValueError("双目定位正在进行")
+            start = time.monotonic()
+            outline = route.map_outline()
+            try:
+                frame, exposure = await navigation_frame(observer, for_map=True)
+                result = await asyncio.to_thread(route.map_position, frame)
+            except ValueError as exc:
+                return {"error": str(exc), "outline": outline, "display_only": draft}
+            if (time.monotonic() - start > .95 or observer.closing or not observer.preview
+                    or observer.preview_pending is not None):
+                raise ValueError("地图位置观测已过期")
+        return {**result, "outline": outline, "display_only": draft,
+                "source": "body_stereo", "left_mono_ns": str(exposure[0]),
+                "right_mono_ns": str(exposure[1])}
     if action in ("navigation_check", "navigation_fix"):
         if command.get("connection") != observer.bridge_connection:
             raise ValueError("需要当前 SDK 会话")
         if command.get("allow_landmarks") is True and not (getattr(observer, "stereo", False) and not observer.navigation):
             # Pin the selected source for the route. Never change a pending pulse into a different move.
             if action == "navigation_check":
-                fallback = (not getattr(observer, "navigation", False)
-                            or observer.navigation_receiving_track is False
-                            or not (Path(__file__).resolve().parent.parent / "family/data/stereo-route.json").is_file())
+                reason = None
+                if not getattr(observer, "navigation", False):
+                    reason = "session_mode"
+                elif observer.navigation_receiving_track is False:
+                    reason = "missing_track"
+                elif not (Path(__file__).resolve().parent.parent / "family/data/stereo-route.json").is_file():
+                    reason = "missing_map"
                 if command.get("for_motion") is True:
-                    observer.landmark_navigation = fallback
+                    observer.landmark_navigation = reason is not None
                     observer.navigation_fix = None
-                if fallback:
-                    return {"source": "main_landmark", "stations": []}
+                if reason:
+                    return {"source": "main_landmark", "stations": [], "stereo_reason": reason}
             elif getattr(observer, "landmark_navigation", False):
                 if not observer.preview or observer.preview_pending is not None or observer.closing:
                     raise ValueError("主摄预览未就绪")
@@ -678,9 +978,70 @@ async def dispatch(observer, command):
                         observer.navigation_fix = None
                     return {"source": "main_landmark", "stations": []}
             return await navigation_fix(observer, command.get("station"))
-    if getattr(observer, "stereo", False) and not (getattr(observer,"navigation",False)
-            and action in ("preview","parameter_query","hunt_release","hunt_pulse","hunt_confirm_front","halt")):
-        raise ValueError("双目静态采集期间，家庭任务和运动控制已停用")
+    if action == "navigation_range_probe":
+        owner = "parent:navigation-range-probe"
+        if (not observer.navigation or command.get("owner") != owner
+                or not observer.bridge_connection or command.get("connection") != observer.bridge_connection
+                or observer.control_owner != "desktop" or observer.control.armed or observer.arm_busy
+                or observer.spotlight.owner or observer.stereo_drive_owner is not None
+                or observer.navigation_lock.locked()):
+            raise ValueError("测距探测需要当前空闲的双目导航会话")
+
+        def check_ready():
+            check_hunt_drive(observer, require_effective_avoidance=False)
+            if not navigation_stationary(observer):
+                raise ValueError("测距探测需要机身停稳")
+
+        check_ready()
+        observer.stereo_drive_owner = observer.control_owner = owner
+        try:
+            await observer.enable_control()
+            await request_drive_avoidance(observer, owner, observer.control.lease, check_ready,
+                                          measure_only=True)
+            return {"avoidance_effective": True,
+                    "distance_cm": observer.latest["Robot"]["data"].get("obstacle_dis"),
+                    "clearance_confirmed": approach_clearance(observer.latest["Robot"]["data"])}
+        finally:
+            try:
+                if observer.control_owner == owner:
+                    if await observer.disable_control("中立测距探测结束") is StopFrameResult.FAILED:
+                        raise ValueError("测距探测结束，摇杆回中发送未确认")
+            finally:
+                observer.stereo_drive_owner = None
+    if action == "navigation_stand":
+        owner = "parent:navigation-stand"
+        if (not observer.stereo or not observer.navigation or command.get("owner") != owner
+                or not observer.bridge_connection or command.get("connection") != observer.bridge_connection
+                or observer.control_owner != "desktop" or observer.control.armed or observer.arm_busy
+                or observer.spotlight.owner or observer.stereo_drive_owner is not None):
+            raise ValueError("导航起身需要当前空闲的双目导航会话")
+        robot = observer.latest.get("Robot", {}).get("data", {})
+        scheduler = observer.latest.get("Scheduler", {}).get("data", {})
+        if (robot.get("robot_state"), scheduler.get("is_locked")) != (0, 1) or abs(robot.get("velocity", 999)) > 10:
+            raise ValueError("导航起身需要确认机身已收纳锁定且静止")
+        observer.stereo_drive_owner = observer.control_owner = owner
+        try:
+            if reason := observer.gate(require_manual=False, stand=True):
+                raise ValueError(reason)
+            await observer.enable_control()
+            return await observer.confirm_pose("stand", observer.control.lease)
+        finally:
+            try:
+                if observer.control_owner == owner:
+                    await observer.disable_control("导航原地起身结束", emergency=True)
+            finally:
+                observer.stereo_drive_owner = None
+    if getattr(observer, "stereo", False):
+        if not getattr(observer, "navigation", False):
+            raise ValueError("双目静态采集期间，家庭任务和运动控制已停用")
+        voice_gimbal = (action == "voice_motion" and command.get("owner") == "parent:voice"
+                        and command.get("command") in ("dance", "cancel"))
+        if not voice_gimbal and action not in ("preview","parameter_query","hunt_release","hunt_pulse","hunt_confirm_front","halt"):
+            if (action == "voice_motion" and command.get("owner") == "parent:voice"
+                    and command.get("command") == "backward"
+                    and command.get("connection") == observer.bridge_connection):
+                raise ValueError("听到了后退。双目看不到身后，请确认安全后用低速示教后退。")
+            raise ValueError("双目导航会话中未开放此控制操作")
     owner = command.get("owner")
     if not isinstance(owner, str) or not 1 <= len(owner) <= 80:
         raise ValueError("缺少有效控制端身份")
@@ -1051,11 +1412,49 @@ async def dispatch(observer, command):
 def attach_family(app, root):
     family_root = root.parent / "family"
     token_path = family_root / "data/bridge-token"
+    proxy_session = None
+
+    async def get_proxy_session():
+        nonlocal proxy_session
+        if proxy_session is None or proxy_session.closed:
+            proxy_session = aiohttp.ClientSession(trust_env=False)
+        return proxy_session
+
+    async def close_proxy_session(_app):
+        if proxy_session is not None and not proxy_session.closed:
+            await proxy_session.close()
+
+    app.on_cleanup.append(close_proxy_session)
 
     def token():
-        if not token_path.is_file():
-            raise web.HTTPServiceUnavailable(text="请先启动 Beni 家庭服务")
-        return token_path.read_text().strip()
+        try:
+            fd = os.open(token_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                secret = os.read(fd, 128).decode("utf-8").strip()
+            finally:
+                os.close(fd)
+        except OSError:
+            raise web.HTTPServiceUnavailable(text="请先启动 Beni 家庭服务") from None
+        if not secret or len(secret) > 128 or not all(c.isalnum() or c in "-_" for c in secret):
+            raise web.HTTPServiceUnavailable(text="家庭服务凭据尚未就绪")
+        return secret
+
+    async def notify_family_connected():
+        try:
+            secret = token()
+        except web.HTTPException:
+            return
+        port = int(os.environ.get("BENI_FAMILY_PORT", "8770"))
+        with suppress(Exception):
+            client = await get_proxy_session()
+            await client.post(
+                f"http://127.0.0.1:{port}/api/connection",
+                json={"action": "wake_standby"},
+                headers={"X-Family-Admin": secret},
+                timeout=aiohttp.ClientTimeout(total=1.5),
+            )
+
+    app["notify_family_connected"] = notify_family_connected
 
     async def bridge(request):
         provided = request.headers.get("Authorization", "").encode()
@@ -1063,11 +1462,17 @@ def attach_family(app, root):
             raise web.HTTPUnauthorized()
         try:
             command = await request.json()
+        except ValueError:
+            return web.json_response({"error": "请求格式无效"}, status=400)
+        if not isinstance(command, dict):
+            return web.json_response({"error": "请求格式无效"}, status=400)
+        try:
             observer = app["state"].get("observer")
             if (command.get("action") == "hunt_pulse"
                     and command.get("direction") in ("forward","left","right")
-                    and not getattr(observer,"navigation",False)):
-                raise ValueError("寻物行走需要机身双目导航定位")
+                    and not (getattr(observer, "navigation", False)
+                             or getattr(observer, "landmark_navigation", False))):
+                raise ValueError("请先为当前连接核对双目路线或主摄地标")
             if command.get("action") == "voice_connect" and command.get("owner") == "parent:voice":
                 port = request.transport.get_extra_info("sockname")[1]
                 return web.json_response(await app["voice_connect"].request(observer, port=port))
@@ -1085,6 +1490,11 @@ def attach_family(app, root):
             raise web.HTTPNotFound()
         if request.method not in {"GET", "HEAD", "POST"}:
             raise web.HTTPMethodNotAllowed(request.method, ["GET", "HEAD", "POST"])
+        expected_cookie = app.get("browser_session_token")
+        if app.get("state", {}).get("browser_bootstrapped") and expected_cookie:
+            provided_cookie = request.cookies.get("beni_console_session", "")
+            if not provided_cookie or not hmac.compare_digest(provided_cookie, expected_cookie):
+                raise web.HTTPForbidden(text="请先在当前浏览器打开本机控制台主页")
         parts = path.split("/")
         original_upload = (request.method == "POST" and len(parts)==3 and parts[0]=="moments"
                            and len(parts[1])==32 and all(c in "0123456789abcdef" for c in parts[1])
@@ -1098,29 +1508,29 @@ def attach_family(app, root):
             if "Range" in request.headers:
                 headers["Range"] = request.headers["Range"]
         try:
-            async with aiohttp.ClientSession(trust_env=False) as client:
-                async with client.request(request.method, f"http://127.0.0.1:{int(os.environ.get('BENI_FAMILY_PORT', '8770'))}/api/"+path, data=body, params=request.query,
-                    headers=headers, allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=1800 if original_upload else 65)) as response:
-                    if 300 <= response.status < 400:
-                        raise web.HTTPBadGateway(text="家庭服务返回意外的跳转")
-                    if media and response.status in {200, 206, 416}:
-                        forwarded = {name: response.headers[name] for name in
-                                     ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
-                                     if name in response.headers}
-                        stream = web.StreamResponse(status=response.status, headers=forwarded)
-                        await stream.prepare(request)
-                        # Once headers are sent, closing a partial stream is safer than appending a new response.
-                        try:
-                            async for chunk in response.content.iter_chunked(65536):
-                                await stream.write(chunk)
-                        except (OSError, aiohttp.ClientError, TimeoutError):
-                            stream.force_close()
-                            if request.transport:
-                                request.transport.close()
-                        return stream
-                    return web.Response(body=await response.read(), status=response.status,
-                        headers={"Content-Type": response.headers.get("Content-Type", "application/octet-stream")})
+            client = await get_proxy_session()
+            async with client.request(request.method, f"http://127.0.0.1:{int(os.environ.get('BENI_FAMILY_PORT', '8770'))}/api/"+path, data=body, params=request.query,
+                headers=headers, allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=1800 if original_upload else 65)) as response:
+                if 300 <= response.status < 400:
+                    raise web.HTTPBadGateway(text="家庭服务返回意外的跳转")
+                if media and response.status in {200, 206, 416}:
+                    forwarded = {name: response.headers[name] for name in
+                                 ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
+                                 if name in response.headers}
+                    stream = web.StreamResponse(status=response.status, headers=forwarded)
+                    await stream.prepare(request)
+                    # Once headers are sent, closing a partial stream is safer than appending a new response.
+                    try:
+                        async for chunk in response.content.iter_chunked(65536):
+                            await stream.write(chunk)
+                    except (OSError, aiohttp.ClientError, TimeoutError):
+                        stream.force_close()
+                        if request.transport:
+                            request.transport.close()
+                    return stream
+                return web.Response(body=await response.read(), status=response.status,
+                    headers={"Content-Type": response.headers.get("Content-Type", "application/octet-stream")})
         except (aiohttp.ClientError, TimeoutError):
             return web.json_response({"error": "家庭服务尚未启动，请运行「启动Beni家庭服务.command」"}, status=503)
 

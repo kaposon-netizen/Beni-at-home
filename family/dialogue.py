@@ -14,7 +14,7 @@ import struct
 import time
 import traceback
 
-from privacy import private_voice_text
+from privacy import private_context, private_voice_text
 from audio import DIALOGUE_MAX_SECONDS as MAX_SECONDS, WAKE_LISTEN_SECONDS, speak_pcm, tempo_pcm
 from beni_voice import spoken_line
 from cloud_voice import CloudVoiceError
@@ -25,11 +25,12 @@ from lt1_expression import speech_icon
 from persona import WAKE_REPLY
 from semantic_turn import AcousticEndpoint, SemanticTurn, EARLY_SILENCE_FRAMES, trim_reply_onset
 from speech_activity import FRAME_BYTES as PCM_FRAME_BYTES, StreamingVad, contains_speech
-from voice_input import NoSpeech, is_voice_filler, subtitle_credit, transcribe_pcm
+from voice_input import MIN_BYTES as ASR_MIN_BYTES, NoSpeech, is_voice_filler, subtitle_credit, transcribe_pcm
 from voice_reply import LOCAL_CONTEXT, VOICE_PRIVATE_CONTEXT, arithmetic_answer, sentences
-from voice_interrupt import REFERENCE_FRAMES, is_interrupt, is_playback_echo
+from voice_interrupt import REFERENCE_FRAMES, is_interrupt, is_playback_echo, reduce_playback_echo
 from intent_plan import verified_pose_steps
-from voice_actions import COMMANDS, command_phrase, suspected_motion, voice_action
+from directed_speech import side_talk_reason
+from voice_actions import COMMANDS, command_phrase, corroborates_action, suspected_motion, unclear_motion, voice_action
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger(__name__)
@@ -48,6 +49,8 @@ INTERRUPT_WINDOW_FRAMES = 16
 INTERRUPT_MIN_FRAMES = 10
 INTERRUPT_STEP_FRAMES = 2
 INTERRUPT_CONFIRM_FRAMES = 16
+PLAYBACK_PCM_IDLE_SECONDS = 20.0
+PLAYBACK_DRAIN_SECONDS = 2.0
 EYE_PHASES = {"listening": b"\x02", "thinking": b"\x03", "checking_wake": b"\x03",
               "executing": b"\x03", "speaking": b"\x04"}
 MOTION_REJECTION_REPLY = {
@@ -72,12 +75,14 @@ WAKE_PREFIX = re.compile(
 def wake_request(transcript, name="小贝", *, fixed_aliases=False):
     """Return the question following a double wake word, or None if absent."""
     if (name == "小贝" or fixed_aliases) and re.fullmatch(
-            rf"{WAKE_GAP}小飞{WAKE_GAP}小(?:飞|兵){WAKE_GAP}", transcript):
+            rf"{WAKE_GAP}小飞{WAKE_GAP}小(?:飞|兵|[贝貝杯]){WAKE_GAP}", transcript):
         return ""
     if name == "小贝" or fixed_aliases:
         mixed = re.match(rf"^{WAKE_GAP}小飞{WAKE_GAP}小[贝貝杯]{WAKE_GAP}", transcript)
-        if mixed and voice_action(transcript[mixed.end():], name=name) in STUNTS:
-            return transcript[mixed.end():].strip()
+        if mixed:
+            command = transcript[mixed.end():].strip()
+            if voice_action(command, name=name) or suspected_motion(command, name):
+                return command
     word = WAKE_NAME if name == "小贝" else re.escape(name)
     pattern = WAKE_PREFIX if name == "小贝" else re.compile(
         rf"^{WAKE_GAP}{word}{WAKE_GAP}{word}(?![a-z]){WAKE_GAP}", re.IGNORECASE)
@@ -90,8 +95,16 @@ def wake_request(transcript, name="小贝", *, fixed_aliases=False):
         repeated = re.match(rf"^{WAKE_GAP}小背{WAKE_GAP}小[背贝]{WAKE_GAP}", transcript)
         if repeated:
             command = transcript[repeated.end():].strip()
-            if voice_action(command, name=name) or suspected_motion(command, name):
+            if not command or voice_action(command, name=name) or suspected_motion(command, name):
                 return command
+    # Allow a single wake word only when followed immediately by an exact closed-vocab
+    # robot command (still subject to dual-ASR confirmation for motion).
+    single_words = rf"(?:{word}|{BENI_WAKE_NAME})" if name == "小贝" else (
+        rf"(?:{word}|{WAKE_NAME}|{BENI_WAKE_NAME})" if fixed_aliases else word
+    )
+    single = re.match(rf"^{WAKE_GAP}{single_words}(?![a-z]){WAKE_GAP}(.+)$", transcript, re.IGNORECASE)
+    if single and voice_action(single[1].strip(), name=name) is not None:
+        return single[1].strip()
     # ASR can move the name to the end. Accept that ordering only for an
     # exact supported command, so a casual mention never wakes the robot.
     if voice_action(transcript, name=name):
@@ -110,7 +123,7 @@ def requests_stop(text, name):
 
 
 def addresses_robot(text, name):
-    prefix = rf"^{WAKE_GAP}(?:{re.escape(name)}|{WAKE_NAME}|{BENI_WAKE_NAME})(?![a-z])"
+    prefix = rf"^{WAKE_GAP}(?:{re.escape(name)}|{WAKE_NAME}|{BENI_WAKE_NAME}|小[飞背]{WAKE_GAP}小[贝貝杯])(?![a-z])"
     return bool(re.match(prefix, text, re.IGNORECASE) or wake_request(text, name, fixed_aliases=True) is not None)
 
 
@@ -332,6 +345,7 @@ class FamilyDialogue:
         self.playing_icon = None
         self.sent_pcm_frames = 0
         self.voice = VoiceSession()
+        self.keep_voice_warm = False
         self.profile = {}
         self.cloud_voice = None
         self.recognizer = VoiceRecognition()
@@ -355,6 +369,9 @@ class FamilyDialogue:
         self.last_spoken_at = 0.
         self.echo_ignored = 0
         self.command_until = 0.
+        self.turn_addressed = True
+        self.turn_captured_at = 0.
+        self.side_talk_ignored = False
         self.sync_content = lambda text: None
         self.end_content = lambda generation: None
         self.last_reply_start_ms = None
@@ -469,6 +486,13 @@ class FamilyDialogue:
                                                  recognize, use_camera, locate_speaker, prepare_reply, commit_reply,
                                                  attention))
         return self.state()
+
+    async def warm_voice(self):
+        return await self.voice.warm()
+
+    async def close_voice(self):
+        self.keep_voice_warm = False
+        await self.voice.close()
 
     async def stop(self):
         if self.active and self.phase != "stopping":
@@ -585,7 +609,8 @@ class FamilyDialogue:
                     if ready:
                         self.stop_confirmed = closed
                 await self.recognizer.close()
-                await self.voice.close()
+                if not self.keep_voice_warm:
+                    await self.voice.close()
                 await self.vad.close()
                 if camera:
                     camera[1].close()
@@ -720,7 +745,7 @@ class FamilyDialogue:
             await self.semantic.close(cancel_rendering=cancel_rendering)
             self.semantic = None
 
-    async def motion_rejection(self, pcm, action, addressed, wake_name, backend, *, followup=False):
+    async def motion_rejection(self, pcm, action, addressed, wake_name, backend, *, followup=False, primary_suspect=False):
         self.recognizer.last_verifier = ""
         self.motion_verifier_text = None
         if not addressed and not followup:
@@ -747,8 +772,10 @@ class FamilyDialogue:
         if not followup and not addresses_robot(second, wake_name):
             return "confirmation_address_mismatch"
         command = second if after_wake is None else after_wake
-        checked = verified_pose_steps(command, wake_name) if isinstance(action, tuple) else voice_action(command, name=wake_name)
-        if checked != action:
+        if isinstance(action, tuple):
+            if verified_pose_steps(command, wake_name) != action:
+                return "confirmation_mismatch"
+        elif not corroborates_action(command, action, name=wake_name, primary_suspect=primary_suspect):
             return "confirmation_mismatch"
         return None
 
@@ -902,7 +929,7 @@ class FamilyDialogue:
                                    and is_playback_echo(command_phrase(transcript, wake_name),
                                                         self.last_spoken, min_chars=2))
                     followup = (self.wake_mode and awake and not addressed and capture_end <= idle_at
-                                and (signature or action in {"stand", "fold", "forward", "backward", "turn_left", "turn_right", "approach", "spin"})
+                                and (signature or action in {"stand", "fold", "forward", "backward", "turn_left", "turn_right", "approach", "spin", "dance"})
                                 and not suspect)
                     if (not motion_echo and not addressed and action in STUNTS and not suspect
                             and pending_wake and capture_end <= pending_wake[2] and self.recognizer.started):
@@ -914,10 +941,13 @@ class FamilyDialogue:
                         except (OSError, TimeoutError, ValueError, RuntimeError):
                             followup = False
                     blocked = ("playback_echo" if motion_echo else
-                               await self.motion_rejection(pcm, action, addressed, wake_name, recognized_backend, followup=followup))
+                               await self.motion_rejection(pcm, action, addressed, wake_name, recognized_backend,
+                                                           followup=followup, primary_suspect=bool(suspect)))
                     motion_verifier = "" if motion_echo else self.recognizer.last_verifier
-                    if self.activity and not motion_echo and not from_local_wake:
-                        self.motion_sample_id = self.activity.record_motion_pcm(
+                    if (self.activity and not motion_echo and not from_local_wake
+                            and not private_voice_text(transcript) and not private_context(transcript)):
+                        self.motion_sample_id = await asyncio.to_thread(
+                            self.activity.record_motion_pcm,
                             pcm, action=action, primary=transcript, verifier_text=self.motion_verifier_text,
                             backend=backend, verifier=motion_verifier, verdict=blocked or "verified",
                             capture_end_ns=round(capture_end * 1_000_000_000))
@@ -950,17 +980,20 @@ class FamilyDialogue:
                                      "capture_to_recognized": round((recognized_at - capture_end) * 1000)}
             if overlap_ms:
                 self.reply_timings_ms["recognition_overlap"] = overlap_ms
-            if not motion_feedback or addressed:
-                idle_at = time.monotonic() + self.idle_seconds
             self.phase = "thinking"
             while not frames.empty():
                 frames.get_nowait()
             compact = command_phrase(re.sub(r"[\s。！？.!?]+", "", transcript), wake_name)
             self.turn_id = time.monotonic_ns()
+            self.turn_addressed = addressed
+            self.turn_captured_at = capture_end
+            self.side_talk_ignored = False
             # Compare the original utterance with control takeovers even when ASR or a wake connection took time.
             self.command_captured_ns = int(capture_end * 1_000_000_000)
             self.private_turn = private_voice_text(transcript)
             if requests_stop(transcript, wake_name):
+                if not motion_feedback or addressed:
+                    idle_at = time.monotonic() + self.idle_seconds
                 if self.on_stop or action != "cancel":
                     await self.dispatch_stop(transcript)
                     continue
@@ -979,6 +1012,17 @@ class FamilyDialogue:
                 self.transcript = self.reply = self.message = ""
                 self.person = ""
                 continue
+            if (self.wake_mode and awake and not addressed and not motion_feedback and transcript
+                    and action is None and unclear_motion(transcript, name=wake_name) is None):
+                bystander = side_talk_reason(
+                    transcript, name=wake_name, route="plan",
+                    recent_reply=self.last_spoken, since_reply_s=capture_end - self.last_spoken_at,
+                )
+                if bystander:
+                    if self.activity:
+                        self.activity.record("voice", "side_talk", "voice", "ignored",
+                                             reason=bystander, turn=self.turn_id)
+                    continue
             self.transcript, self.reply = transcript, ""
             self.reply_provider = ""
             self.message = ""
@@ -1036,13 +1080,15 @@ class FamilyDialogue:
                 if commit_reply and not interrupted:
                     commit_reply(transcript, self.reply, member_id)
             elif answer is None:
-                idle_at = time.monotonic() + self.idle_seconds
+                if not self.side_talk_ignored and (addressed or action in MOTION_ACTIONS or isinstance(action, tuple)):
+                    idle_at = time.monotonic() + self.idle_seconds
                 continue
             elif isinstance(answer, str):
                 self.reply_provider = self.reply_provider or "local"
                 self.reply = answer.strip()[:250]
                 if not self.reply:
-                    self.message = "没有生成语音回答，请再问一次。"
+                    if not self.side_talk_ignored:
+                        self.message = "没有生成语音回答，请再问一次。"
                     continue
                 self.phase = "speaking"
                 self.reply_timings_ms["first_text"] = round((reply_at - recognized_at) * 1000) - self.reply_timings_ms.get("speaker_identity", 0)
@@ -1053,7 +1099,8 @@ class FamilyDialogue:
                     interrupted = await self.send_interruptible(
                         frames, output, capture_end=capture_end, audio=self.stream_answer_audio(answer, reply_at=reply_at))
                 if not self.reply:
-                    self.message = "没有生成语音回答，请再问一次。"
+                    if not self.side_talk_ignored:
+                        self.message = "没有生成语音回答，请再问一次。"
                     continue
                 if commit_reply and not interrupted:
                     commit_reply(transcript, self.reply, member_id)
@@ -1144,18 +1191,23 @@ class FamilyDialogue:
         recent = deque(maxlen=INTERRUPT_WINDOW_FRAMES)
         count = 0
         confirmed_once = False
+        previous_short = None
         background = tuple(self.recent_mic_power)
         noise_floor = round(math.sqrt(sum(background) / len(background))) if background else 0
         while True:
             frame = await frames.get()
             if self.phase != "speaking":
                 continue
+            timing = self.reply_timings_ms
+            timing["interrupt_mic_frames"] = timing.get("interrupt_mic_frames", 0) + 1
             recent.append(frame)
             count += 1
             if len(recent) < INTERRUPT_MIN_FRAMES or count % INTERRUPT_STEP_FRAMES:
                 continue
             reference = self.interrupt_reference(len(recent))
             candidate = await self.vad.interrupt_candidate(b"".join(recent), reference, noise_floor=noise_floor)
+            if candidate:
+                timing["interrupt_voiced_windows"] = timing.get("interrupt_voiced_windows", 0) + 1
             if candidate and confirmed_once:
                 onset = tuple(candidate[i:i + PCM_FRAME_BYTES] for i in range(0, len(candidate), PCM_FRAME_BYTES))
                 if spoken is None:
@@ -1168,14 +1220,37 @@ class FamilyDialogue:
                     residual = await self.vad.interrupt_candidate(
                         b"".join(probe), self.interrupt_reference(len(probe)), noise_floor=noise_floor,
                     )
-                    if residual:
-                        audio = candidate + b"".join(tail[:-len(probe)]) + residual
-                        text = await self.recognizer.transcribe(audio, quiet_hint="")
-                        if (text and not subtitle_credit(text) and not is_voice_filler(text)
-                                and not is_playback_echo(text, spoken or self.reply, min_chars=1)):
-                            return onset + tail
-                except (TimeoutError, NoSpeech, OSError, ValueError):
-                    pass
+                    # The last 200 ms can be quiet even though the beginning of the
+                    # confirmation window contains the rest of the user's words.
+                    clean_tail = reduce_playback_echo(b"".join(tail), self.interrupt_reference(len(tail)))
+                    audio = (candidate + clean_tail).ljust(ASR_MIN_BYTES, b"\0")
+                    timing["interrupt_asr_checks"] = timing.get("interrupt_asr_checks", 0) + 1
+                    text = await self.recognizer.transcribe(audio, quiet_hint="")
+                    if not residual:
+                        timing["interrupt_quiet_tail_checks"] = timing.get("interrupt_quiet_tail_checks", 0) + 1
+                    name = self.profile.get("name", "小贝")
+                    explicit_stop = requests_stop(text, name)
+                    phrase = re.sub(r"[^\w]", "", text)
+                    if not text or subtitle_credit(text) or is_voice_filler(text):
+                        reason = "no_words"
+                    elif is_playback_echo(text, spoken or self.reply, min_chars=1):
+                        reason = "playback_echo"
+                    elif not (residual or explicit_stop or len(phrase) >= 2):
+                        # One isolated syllable can be an ASR artifact. A second
+                        # independent, non-echo onset can confirm a repeated word.
+                        now = time.monotonic()
+                        if phrase and previous_short and previous_short[0] == phrase and now - previous_short[1] <= 2:
+                            timing["interrupt_repeated_word"] = True
+                            return tuple(audio[i:i + PCM_FRAME_BYTES] for i in range(0, len(audio), PCM_FRAME_BYTES))
+                        previous_short = (phrase, now)
+                        reason = "short_ambiguous"
+                    else:
+                        if not residual and explicit_stop:
+                            timing["interrupt_quiet_tail_stop"] = True
+                        return tuple(audio[i:i + PCM_FRAME_BYTES] for i in range(0, len(audio), PCM_FRAME_BYTES))
+                    timing["interrupt_rejected_" + reason] = timing.get("interrupt_rejected_" + reason, 0) + 1
+                except (TimeoutError, NoSpeech, OSError, ValueError) as error:
+                    timing["interrupt_check_error"] = type(error).__name__
                 recent.clear()
                 confirmed_once = False
                 continue
@@ -1246,16 +1321,27 @@ class FamilyDialogue:
 
     async def answer_audio(self, text):
         produced = False
+        self.voice.allow_cache = not self.private_turn
         try:
             async with aclosing(self.voice.blocks(text)) as blocks:
                 async for block in blocks:
+                    if not produced:
+                        if getattr(self.voice, "last_was_cold", False):
+                            self.reply_timings_ms["tts_cold"] = True
+                        if getattr(self.voice, "last_was_cached", False):
+                            self.reply_timings_ms["tts_cached"] = True
                     produced = True
                     yield block
         except (OSError, EOFError, TimeoutError, ValueError) as error:
             await self.voice.close()
+            if self.keep_voice_warm:
+                asyncio.create_task(self.warm_voice())
             if produced:
                 raise ValueError("本次播报中断") from error
+            self.reply_timings_ms["tts_fallback"] = True
             yield await speak_pcm(text, profile={**self.profile, "rate": 1})
+        finally:
+            self.voice.allow_cache = False
 
     async def stream_answer_audio(self, answer, *, reply_at=None):
         if self.cloud_voice is not None:
@@ -1364,6 +1450,8 @@ class FamilyDialogue:
                         async for block in blocks:
                             if reply_at is not None and "first_pcm" not in self.reply_timings_ms:
                                 self.reply_timings_ms["first_pcm"] = round((asyncio.get_running_loop().time() - started) * 1000)
+                                if getattr(self.voice, "last_was_cold", False):
+                                    self.reply_timings_ms["tts_cold"] = True
                             if first_audio:
                                 trimmed = trim_reply_onset(block)
                                 if len(trimmed) >= PCM_FRAME_BYTES:
@@ -1408,6 +1496,14 @@ class FamilyDialogue:
                     generation = self.sync_content(content)
                     self.playing_icon = icon
                 last_text = content
+        async def drain_output():
+            try:
+                async with asyncio.timeout(PLAYBACK_DRAIN_SECONDS):
+                    await output.drain()
+            except TimeoutError as error:
+                self.reply_timings_ms["playback_stall"] = "output_drain"
+                raise ValueError("机身播报传输停滞，本轮音频已结束") from error
+
         try:
             loop = asyncio.get_running_loop()
             due = loop.time()
@@ -1415,7 +1511,21 @@ class FamilyDialogue:
             source = audio if audio is not None else self.answer_audio(text)
             rate = self.profile.get("rate", 1)
             async with aclosing(tempo_pcm(source, rate) if rate != 1 else source) as blocks:
-                async for block in blocks:
+                sent_before = self.sent_pcm_frames
+                while True:
+                    # Once output starts, silence from the source must not hold the speaking state forever.
+                    progressed = self.sent_pcm_frames != sent_before
+                    deadline = asyncio.timeout(PLAYBACK_PCM_IDLE_SECONDS if progressed else None)
+                    try:
+                        async with deadline:
+                            block = await anext(blocks)
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as error:
+                        if not deadline.expired():
+                            raise
+                        self.reply_timings_ms["playback_stall"] = "pcm_source"
+                        raise ValueError("播报音频流停止输出，本轮音频已结束") from error
                     if synthesis_at is not None:
                         self.reply_timings_ms["first_pcm"] = round((loop.time() - synthesis_at) * 1000)
                         synthesis_at = None
@@ -1428,7 +1538,7 @@ class FamilyDialogue:
                         frame = pcm[offset:offset + PCM_FRAME_BYTES]
                         self.playback_reference.append((loop.time(), frame))
                         output.write(frame)
-                        await output.drain()
+                        await drain_output()
                         mark_output()
                         self.sent_pcm_frames += 1
                         if playback_started is not None:
@@ -1450,7 +1560,7 @@ class FamilyDialogue:
             if pending:
                 await asyncio.sleep(max(0, due - loop.time()))
                 output.write(pending.ljust(PCM_FRAME_BYTES, b"\x00"))
-                await output.drain()
+                await drain_output()
                 mark_output()
                 self.sent_pcm_frames += 1
                 if playback_started is not None:

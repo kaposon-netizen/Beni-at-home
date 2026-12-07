@@ -42,6 +42,7 @@ func faceBoxes(_ request: VNDetectFaceRectanglesRequest) -> [[String:Any]] {
 }
 let arguments = Array(CommandLine.arguments.dropFirst())
 let flowOnly = arguments == ["--flow"]
+let showcaseOnly = arguments == ["--showcase"]
 let yolo: VNCoreMLRequest? = try {
     guard arguments.count == 2, arguments[0] == "--follow-model" else { return nil }
     let config = MLModelConfiguration()
@@ -84,6 +85,84 @@ func bodyPoints(_ request: VNDetectHumanBodyPoseRequest) -> [[String:[Double]]] 
         return points
     }
 }
+
+// Fast positive evidence for one clear way of presenting a work: someone faces
+// the camera, points to an item, and an open second hand supports that same item.
+// Ambiguous poses and unrecognised items go to the usual semantic reviewer.
+func showcaseEvidence(_ handler: VNImageRequestHandler, faces: VNDetectFaceRectanglesRequest) throws -> [String:Any] {
+    let visible = (faces.results ?? []).filter { $0.confidence >= 0.65 }
+    guard !visible.isEmpty else { return [:] }
+    let hands = VNDetectHumanHandPoseRequest()
+    hands.maximumHandCount = 5
+    try handler.perform([hands])
+    let observations = hands.results ?? []
+    // Downcast faces alone say little. Require hands also visibly working well
+    // below those faces, with the fingers directed down at their own workspace.
+    let workingLow = observations.filter { hand in
+        guard let finger = try? hand.recognizedPoint(.indexTip),
+              let base = try? hand.recognizedPoint(.indexMCP),
+              finger.confidence >= 0.45, base.confidence >= 0.45,
+              finger.location.y < base.location.y - 0.025 else { return false }
+        return visible.allSatisfy {
+            finger.location.y < $0.boundingBox.minY - $0.boundingBox.height * 0.8
+        }
+    }
+    let pitches = visible.compactMap { $0.pitch?.doubleValue }
+    if pitches.count == visible.count, pitches.allSatisfy({ $0 > 0.15 }),
+       pitches.contains(where: { $0 > 0.35 }), workingLow.count >= 2 {
+        return ["showcase_exclude":"working_below"]
+    }
+    guard observations.count >= 2, let face = visible.first(where: {
+        abs($0.yaw?.doubleValue ?? 10) < 0.4 && abs($0.pitch?.doubleValue ?? 10) < 0.32
+    }) else { return [:] }
+    typealias Joint = VNHumanHandPoseObservation.JointName
+    func point(_ hand: VNHumanHandPoseObservation, _ joint: Joint, _ threshold: Float = 0.5) -> CGPoint? {
+        guard let value = try? hand.recognizedPoint(joint), value.confidence >= threshold else { return nil }
+        return value.location
+    }
+    let fw = face.boundingBox.width, fh = face.boundingBox.height
+    var indicatedRegion: [Double]?
+    for (index, hand) in observations.enumerated() {
+        guard let tip = point(hand,.indexTip), let base = point(hand,.indexMCP),
+              let middle = point(hand,.middleTip), let middleBase = point(hand,.middleMCP) else { continue }
+        let dx = tip.x-base.x, length = abs(dx)
+        guard length > fw*0.28, abs(tip.y-base.y) < length*0.65,
+              hypot(middle.x-middleBase.x, middle.y-middleBase.y) < length*0.6 else { continue }
+        for (other, support) in observations.enumerated() where other != index {
+            // An item resting on the palm can partly occlude a fingertip. Require
+            // two extended fingers plus an independently classified object above.
+            guard let finger = point(support,.indexTip,0.32), let knuckle = point(support,.indexMCP,0.32),
+                  let second = point(support,.middleTip,0.32), let secondBase = point(support,.middleMCP,0.32) else { continue }
+            let reach = finger.x-knuckle.x
+            guard abs(reach) > fw*0.23, (second.x-secondBase.x)*reach > 0,
+                  abs(finger.y-knuckle.y) < abs(reach), abs(second.x-finger.x) < fw*0.55 else { continue }
+            let x = (finger.x+knuckle.x)/2, bottom = (finger.y+knuckle.y)/2
+            let ahead = (x-tip.x)*(dx.sign == .minus ? -1.0 : 1.0)
+            guard ahead > 0, ahead < fw*1.7, tip.y-bottom > fh*0.25, tip.y-bottom < fh*2.2 else { continue }
+            let roi = CGRect(x:x-fw*0.8,y:bottom-fh*0.08,width:fw*1.6,height:fh*2.9)
+                .intersection(CGRect(x:0,y:0,width:1,height:1))
+            guard roi.width >= fw, roi.height >= fh, roi.contains(CGPoint(x:x,y:tip.y)) else { continue }
+            // The supporting hand and pointing ray bound a central patch of the
+            // presumed object. If the classifier fails, retain it so the caller
+            // can detect a completely empty/occluded target area.
+            let span = min(1.3*fw, 2*max(0.02,abs(x-tip.x)))
+            indicatedRegion = [x-span*0.32, 1-tip.y, span*0.64, (tip.y-bottom)*0.82]
+            let classify = VNClassifyImageRequest()
+            classify.regionOfInterest = roi
+            try handler.perform([classify])
+            // Whitelist concrete categories a household might hold up for the
+            // camera. Generic labels such as person, clothing or room do not count.
+            let items: Set<String> = ["toy","figurine","doll","art","painting","drawing","sculpture",
+                                      "book","musical_instrument","craft","flower","food","trophy"]
+            if let label = classify.results?.first(where: { $0.confidence >= 0.72 && items.contains($0.identifier) }) {
+                return ["displayed_object":label.identifier]
+            }
+        }
+    }
+    if let indicatedRegion { return ["showcase_region":indicatedRegion] }
+    return [:]
+}
+
 func detect(_ image: CGImage) throws -> [String:Any] {
     let handler = VNImageRequestHandler(cgImage: image, options: [:])
     let faces = VNDetectFaceRectanglesRequest()
@@ -96,7 +175,11 @@ func detect(_ image: CGImage) throws -> [String:Any] {
     people.upperBodyOnly = false
     try handler.perform([people, faces])
     let boxes = (people.results ?? []).filter { $0.confidence >= 0.65 }.prefix(5).map { box($0.boundingBox, $0.confidence) }
-    return ["boxes":boxes, "faces":faceBoxes(faces), "source":"macOS Vision"]
+    var result: [String:Any] = ["boxes":boxes, "faces":faceBoxes(faces), "source":"macOS Vision"]
+    if showcaseOnly, let evidence = try? showcaseEvidence(handler, faces: faces) {
+        for (key,value) in evidence { result[key] = value }
+    }
+    return result
 }
 func flowImage(_ image: CGImage) throws -> CGImage {
     let width = min(image.width, 320), height = max(1, image.height*width/image.width)

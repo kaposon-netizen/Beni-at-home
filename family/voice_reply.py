@@ -47,7 +47,7 @@ def arithmetic_answer(text):
 async def sentences(deltas):
     pending = ""
     # Start playback at the first substantial natural pause, then keep later phrases together.
-    boundary = re.compile(r"[。！？!?；;]|(?<=.{10})，")
+    boundary = re.compile(r"[。！？!?；;]|(?<=.{5})，")
     later_boundary = re.compile(r"[。！？!?；;]|(?<=.{20})[，、]")
     edge = "。！？!?；;，、 \n"
     minimum = 5

@@ -9,7 +9,7 @@ import time
 import aiohttp
 
 from landmarks import LANDMARKS
-from seek_navigation import HuntNavigator
+from seek_navigation import HuntNavigator, LandmarkPending
 from seek_perception import HuntVision
 from store import household_label
 
@@ -41,11 +41,13 @@ class ObjectHunt:
         self.views = {}
         self.anchor = self.destination = None
         self.last_side = "center"
+        self.gimbal_offset = 0
         self.connection = None
         self.target = ""
         self.offer_until = 0.
         self.offer_to = None
         self.interrupted_phase = None
+        self.arrival_pending = None
         self.evidence = self.evidence_id = self.evidence_kind = None
 
     @property
@@ -55,7 +57,7 @@ class ObjectHunt:
     def status(self):
         return {"phase": self.phase, "active": self.busy, "route": list(self.route),
                 "visited": list(self.views), "hops": list(self.hops),
-                "message": self.message, "target": self.target,
+                "message": self.message, "target": self.target, "arrival_pending": self.arrival_pending,
                 "can_resume": self.phase == "blocked" and self.interrupted_phase in ("surveying", "guiding"),
                 "evidence_kind": self.evidence_kind, "evidence_url":
                 "/api/home/household/hunt-evidence/" + self.evidence_id if self.evidence_id else None}
@@ -90,6 +92,7 @@ class ObjectHunt:
                                  visited=list(self.views), message=message)
 
     def launch(self, phase, message, work, timeout):
+        self.arrival_pending = None
         self.update(phase, message)
         async def run():
             try:
@@ -97,6 +100,8 @@ class ObjectHunt:
                     await work()
             except ERRORS as exc:
                 self.interrupted_phase = phase
+                if isinstance(exc, LandmarkPending):
+                    self.arrival_pending = {"tag": exc.tag_id, "stereo_stopped": True, "main_landmark": "pending"}
                 detail = str(exc) if isinstance(exc, ValueError) else "本机服务或设备响应超时，请查看连接和画面。"
                 if isinstance(exc, sqlite3.Error):
                     detail = "本地数据库暂不可用，请检查家庭服务后重试。"
@@ -179,6 +184,7 @@ class ObjectHunt:
                 await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
             self.offer_until = 0.
+            self.arrival_pending = None
             if reset:
                 self.clear()
             else:
@@ -265,6 +271,10 @@ class ObjectHunt:
 
     async def guide(self):
         await self.preview()
+        while self.nav.source == "main_landmark" and self.gimbal_offset != 0:
+            back = "left" if self.gimbal_offset > 0 else "right"
+            await self.nav.aim(back, connection=self.connection)
+            self.gimbal_offset += -1 if back == "left" else 1
         start, end = self.route.index(self.anchor), self.route.index(self.destination)
         step = 1 if start < end else -1
         for index in [start, *range(start + step, end + step, step)]:
@@ -286,6 +296,7 @@ class ObjectHunt:
                     state = await self.check_session()
                     if state.get("groups", {}).get("Robot", {}).get("data", {}).get("robot_state") == 3:
                         await self.nav.aim(side, connection=self.connection)
+                        self.gimbal_offset += 1 if side == "right" else -1
                         continue
             if result["status"] != "one":
                 self.update("ready", f"我到了{LANDMARKS[self.anchor]}。现在镜头里没能唯一确认{self.target}，可能已经挪过了。")
@@ -300,6 +311,7 @@ class ObjectHunt:
                 break
             try:
                 await self.nav.aim(side, connection=self.connection)
+                self.gimbal_offset += 1 if side == "right" else -1
             except ValueError as exc:
                 direction = "右边" if side == "right" else "左边"
                 raise ValueError(f"我在{LANDMARKS[self.anchor]}看到了{self.target}{position}，在画面{direction}。云台还没对准。{exc}") from exc

@@ -11,10 +11,26 @@ def is_interrupt(text):
     return bool(re.fullmatch(INTERRUPT, normalized))
 
 
+_ECHO_MAP = str.maketrans({
+    "0": "零", "1": "一", "2": "二", "3": "三", "4": "四",
+    "5": "五", "6": "六", "7": "七", "8": "八", "9": "九",
+    "〇": "零", "两": "二", "+": "加", "=": "等于", "%": "百分之",
+})
+
+
+def _echo_canonical(text):
+    mapped = re.sub(r"(?<=\d)\.(?=\d)", "点", text.casefold()).translate(_ECHO_MAP)
+    return "".join(c for c in mapped if c.isalnum()).rstrip("喵")
+
+
 def is_playback_echo(transcript, spoken, *, min_chars=4):
     phrase = "".join(c for c in transcript.casefold() if c.isalnum()).rstrip("喵")
     voice = "".join(c for c in spoken.casefold() if c.isalnum()).rstrip("喵")
-    return (len(phrase) >= min_chars and phrase in voice) or (not phrase and "喵" in transcript)
+    if (len(phrase) >= min_chars and phrase in voice) or (not phrase and "喵" in transcript):
+        return True
+    canon_phrase = _echo_canonical(transcript)
+    canon_voice = _echo_canonical(spoken)
+    return len(canon_phrase) >= min_chars and canon_phrase in canon_voice
 
 
 def reduce_playback_echo(pcm, reference):

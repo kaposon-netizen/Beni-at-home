@@ -13,6 +13,7 @@ VOICE_DRIVE_POWER = MAX_POWER
 AXES = ("forward", "turn", "yaw", "pitch")
 MANEUVERS = {"jump": 0, "long_jump": 0, "flip_forward": 1, "flip_back": 2, "flip_left": 3, "flip_right": 4}
 IMAGE_YAW_MAX = .30
+VOICE_GIMBAL_OWNER = "parent:voice:gimbal"
 IMAGE_YAW_PULSE_SECONDS = .18
 IMAGE_YAW_MAX_PULSES = 5
 

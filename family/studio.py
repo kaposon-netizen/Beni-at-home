@@ -126,6 +126,11 @@ class Studio:
                   "cloud_model": "", "cloud_voice": "", "api_key": "", **self.data.get("models", {})}
         if config["provider"] == "local":
             config.update(mode="local", provider="existing")
+        # Older installations could pick separate models for each task.
+        # Preserve a single explicit choice; conflicting legacy overrides use the shared default.
+        choices = {config[k] for k in ("local", "vision", "voice") if config[k]}
+        shared = choices.pop() if len(choices) == 1 else ""
+        config.update(local=shared, vision=shared, voice=shared)
         return config
 
     def model_settings(self, body):
@@ -147,7 +152,11 @@ class Studio:
         custom = provider in CLOUD_PROVIDERS
         if custom and mode == "hybrid" and not key:
             raise ValueError("请填写服务商的 API key，或先选择「全本地」")
-        return {**{field: local_model_name(body.get(field, old[field])) for field in ("local", "vision", "voice")},
+        choices = {local_model_name(body[k]) for k in ("local", "vision", "voice") if k in body}
+        if len(choices) > 1:
+            raise ValueError("对话、语音回答和识图需要共用一个多模态模型")
+        shared = choices.pop() if choices else old["local"]
+        return {"local": shared, "vision": shared, "voice": shared,
                 "mode": mode, "provider": provider, "api_key": key if custom else "",
                 "cloud_model": model_name(body.get("cloud_model", old["cloud_model"] if same_provider else ""),
                                           required=custom and mode == "hybrid"),
@@ -179,6 +188,8 @@ class Studio:
         disabled = {row["id"] for row in skills["builtin"] if not row["enabled"]}
         custom = [dict(row) for row in skills["custom"]]
         action, target = body.get("action"), body.get("id")
+        if target is not None and not isinstance(target, str):
+            raise ValueError("技能编号格式无效")
         match = next((row for row in custom if row["id"] == target), None)
         if action == "toggle" and type(body.get("enabled")) is bool:
             if target in {row["id"] for row in skills["builtin"]}:

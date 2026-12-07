@@ -4,6 +4,7 @@ from contextlib import aclosing, suppress
 import ctypes
 import ctypes.util
 from pathlib import Path
+import shutil
 from struct import Struct
 import sys
 import tempfile
@@ -98,8 +99,9 @@ class OpusDecoder:
 
 async def tempo_pcm(blocks, rate):
     """Change the speed of a 48 kHz stream without changing its pitch."""
+    ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
     process = await asyncio.create_subprocess_exec(
-        "/opt/homebrew/bin/ffmpeg", "-v", "error", "-f", "s16le", "-ar", "48000", "-ac", "1",
+        ffmpeg, "-v", "error", "-f", "s16le", "-ar", "48000", "-ac", "1",
         "-i", "pipe:0", "-af", f"atempo={rate}", "-f", "s16le", "-flush_packets", "1", "pipe:1",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
 
@@ -150,7 +152,8 @@ async def speak_pcm(text, *, profile=None):
                 process.kill()
                 await process.wait()
         filters = ["-af", f"atempo={rate}"] if rate != 1 else []
-        process = await asyncio.create_subprocess_exec("/opt/homebrew/bin/ffmpeg", "-v", "error", "-i", path, *filters,
+        ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+        process = await asyncio.create_subprocess_exec(ffmpeg, "-v", "error", "-i", path, *filters,
             "-f", "s16le", "-ac", "1", "-ar", "48000", "pipe:1",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:

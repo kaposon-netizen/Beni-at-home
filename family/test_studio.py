@@ -20,13 +20,13 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             app = create_app(folder)
             hub = app["hub"]
-            hub.brain.installed_models = AsyncMock(return_value=[{"name": "fixture:4b"}, {"name": "fixture-vision:1b"}])
+            hub.brain.installed_models = AsyncMock(return_value=[{"name": "fixture-vision:1b", "vision": True}])
             headers = {"X-Family-Admin": hub.token}
             async with TestClient(TestServer(app)) as client:
                 self.assertEqual((await client.get("/api/studio/models")).status, 401)
                 key = "synthetic-fixture-key"
                 response = await client.post("/api/studio/models", headers=headers, json={
-                    "local": "fixture:4b", "vision": "fixture-vision:1b", "provider": "openai",
+                    "local": "fixture-vision:1b", "provider": "openai",
                     "cloud_model": "fixture-cloud", "api_key": key,
                 })
                 self.assertEqual(response.status, 200)
@@ -34,7 +34,8 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(outcome["has_key"])
                 self.assertNotIn("api_key", outcome["settings"])
                 self.assertNotIn(key, await response.text())
-                self.assertEqual(hub.brain.model, "fixture:4b")
+                self.assertEqual(hub.brain.model, "fixture-vision:1b")
+                self.assertEqual(hub.voice_choice("stale-override"), hub.brain.model)
                 self.assertEqual(hub.brain.vision_override, "fixture-vision:1b")
                 self.assertEqual(stat.S_IMODE((Path(folder) / "studio.json").stat().st_mode), 0o600)
                 self.assertNotIn(key, (Path(folder) / "studio.json").read_text())
@@ -100,7 +101,8 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         ollama.router.add_post("/api/show", model_info)
         with tempfile.TemporaryDirectory() as folder:
             async with TestServer(ollama) as local:
-                brain = Brain(str(local.make_url("/")), model=GEMMA_VOICE_MODEL, vision_model="fixture-vision:1b")
+                brain = Brain(str(local.make_url("/")), model="fixture-vision:1b")
+                brain.worker.installed = lambda _name: False
                 agent = ArkAgent("cloud-text:v1", "fixture-secret-key", voice_model="cloud-voice:v2")
                 app = create_app(folder, brain, cloud_agent=agent, default_voice_model=GEMMA_VOICE_MODEL)
                 async with TestClient(TestServer(app)) as client:
@@ -110,7 +112,7 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(data["installed"], [
                         {"name": GEMMA_VOICE_MODEL, "vision": False}, {"name": "fixture-vision:1b", "vision": True}])
                     self.assertEqual(data["defaults"], {
-                        "local": GEMMA_VOICE_MODEL, "vision": "fixture-vision:1b", "voice": GEMMA_VOICE_MODEL})
+                        "local": "fixture-vision:1b", "vision": "fixture-vision:1b", "voice": "fixture-vision:1b"})
                     self.assertEqual(data["external"], {"provider": "ark", "text": "cloud-text:v1", "voice": "cloud-voice:v2"})
                     self.assertNotIn("fixture-secret-key", await response.text())
                     self.assertNotIn("private model file", await response.text())

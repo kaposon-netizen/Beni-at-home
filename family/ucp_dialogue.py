@@ -232,8 +232,16 @@ async def run(host, duration, face_fd):
         face_channel.setblocking(False)
 
     def listen(frame):
-        output.write(frame)
-        output.flush()
+        try:
+            output.write(frame)
+            output.flush()
+        except BlockingIOError:
+            pass
+
+    def _emit_stderr(payload):
+        with suppress(BlockingIOError, BrokenPipeError, OSError):
+            sys.stderr.write(json.dumps(payload) + "\n")
+            sys.stderr.flush()
 
     geometry = None
     try:
@@ -248,7 +256,7 @@ async def run(host, duration, face_fd):
             listen((json.dumps({"ready": True, **timing}) + "\n").encode())
 
         def report(timing):
-            print(json.dumps(timing), file=sys.stderr, flush=True)
+            _emit_stderr(timing)
 
         await relay(bridge, host, bridge.UCP_DEFAULT_PORT, identity, key, microphone_pcm,
                     ready, listen, stop, duration=duration, face_channel=face_channel, report=report, geometry=geometry)

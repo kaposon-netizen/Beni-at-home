@@ -52,7 +52,7 @@
   <main id="main-content">
     <div class="workspace" id="console-view">
       <section class="video-section card" id="live-preview" aria-labelledby="preview-heading">
-        <div class="section-head"><h2 id="preview-heading"><span class="signal-dot" id="video-dot"></span>实时画面</h2><div class="preview-controls"><span id="video-format">等待视频</span><button id="preview" class="button secondary" disabled>开启预览</button></div></div>
+        <div class="section-head"><h2 id="preview-heading"><span class="signal-dot" id="video-dot"></span>实时画面</h2><div class="preview-controls"><label class="preview-option"><input id="preview-auto-close" type="checkbox">自动关闭预览</label><span id="video-format">等待视频</span><button id="preview" class="button secondary" disabled>开启预览</button></div></div>
         <div class="video-stage" id="video-stage">
           <video id="video" muted playsinline></video>
           <div id="video-placeholder">
@@ -78,6 +78,7 @@
         <div class="pilot-actions"><button class="button secondary" id="control-arm" disabled>启用遥控</button><button class="button stop-button" id="halt" disabled>立即暂停 <kbd>Space</kbd></button></div>
         <button id="confirm-manual-unplugged" class="button secondary" hidden>已拔线并离开座充，确认本次连接</button>
         <p id="control-status" role="status" aria-live="polite">按住方向移动，松手归中。离开遥控区会停用。</p>
+        <div id="pilot-mode-note" class="muted"></div>
         <div class="pilot-pads">
           <div class="joystick-group">
             <h3>底盘</h3>
@@ -95,6 +96,10 @@
           </div>
         </div>
         <div class="pose-actions"><button class="button secondary" id="stand" disabled>起身 <kbd>R</kbd></button><button class="button secondary" id="fold" disabled>收纳 <kbd>F</kbd></button></div>
+        <div id="pilot-stereo-recording" hidden>
+          <button class="button secondary" id="pilot-stereo-record" type="button" disabled>录制双目序列</button>
+          <span id="pilot-stereo-record-status" class="muted" role="status"></span>
+        </div>
         <div class="drive-extra">
           <div class="turn-setting">
             <label for="turn-power" title="直行、边走边转和云台使用 20% 杆量。Esc 停用遥控。">原地转向杆量</label>
@@ -114,6 +119,13 @@
           </div>
         </div>
       </section>
+      <details class="card" id="home-map">
+        <summary>家庭地图</summary>
+        <p id="home-map-status" role="status">需要已建图路线和双目导航预览</p>
+        <canvas id="home-map-canvas" width="720" height="320" aria-label="已建图路线及 Beni 位置">
+          地图需要支持 Canvas 的浏览器。
+        </canvas>
+      </details>
     </div>
     <section class="card page-panel household-tools" id="album-view" aria-label="家庭记录" hidden>
       <div class="records-toolbar">
@@ -224,9 +236,7 @@
             <article class="card">
               <h3>本地模型</h3>
               <div class="studio-fields">
-                <label>文字问答模型 <select name="local" disabled><option>正在读取模型…</option></select></label>
-                <label>视觉模型 <select name="vision" disabled><option>正在读取模型…</option></select></label>
-                <label>语音问答模型 <select name="voice" disabled><option>正在读取模型…</option></select></label>
+                <label>对话与识图模型 <select name="local" disabled><option>正在读取模型…</option></select></label>
               </div>
               <p class="small">文字问答用于网页聊天。语音问答根据转写生成回复文字，可边生成边朗读。两个入口可以用同一个模型，音色在「Beni 人设」中设置。</p>
               <p class="small" id="ai-local-effective" role="status"></p>
@@ -278,7 +288,7 @@
                 </div>
                 <label class="check" id="follow-confirmation" hidden><input id="follow-trial" type="checkbox"> 已拔掉充电线，测试区域已清空，成人持实体遥控器在场</label>
                 <label for="moment-strategy">挑选方式</label>
-                <select id="moment-strategy"><option value="guided" selected>智能留念 · 人物动作与构图</option><option value="scene">视觉模型 · 理解场景</option><option value="fast">快速留念 · 从短片选照片</option><option value="showcase" hidden>只拍展示作品</option></select>
+                <select id="moment-strategy"><option value="guided" selected>智能留念 · 人物动作与构图</option><option value="scene">实时选片 · 构图与视觉复核</option><option value="fast">快速留念 · 从短片选照片</option><option value="showcase" hidden>只拍展示作品</option></select>
                 <label for="cue-mode">拍摄前提醒</label>
                 <select id="cue-mode"><option value="off">无提示，自动抓拍</option><option value="speech">Beni 语音提示</option></select>
                 <p class="small">Beni 原声短句尚待设备接口验证。</p>
@@ -545,7 +555,7 @@
             </div>
             <form id="navigation-model-form" class="row">
               <label for="navigation-model">路线视觉复核</label>
-              <select id="navigation-model" name="model"><option value="dedicated">Qwen-Drive 本机专用模型</option><option value="local">当前 Ollama 视觉模型</option></select>
+              <select id="navigation-model" name="model"><option value="dedicated">Qwen-Drive 本机专用模型</option><option value="local">当前共用视觉模型</option></select>
               <button type="submit" class="button secondary">保存</button><span id="navigation-model-result" role="status"></span>
             </form>
           </article>
@@ -759,7 +769,7 @@
             <video id="stereo-video" muted playsinline hidden></video>
             <canvas id="stereo-pair" width="1280" height="480" class="stereo-pair" aria-label="双目左右画面"></canvas>
             <button class="button secondary" id="stereo-save" type="button" disabled>保存双目图像与时间数据</button>
-            <button class="button secondary" id="stereo-record" type="button" disabled>录制双目序列</button>
+            <button class="button secondary" id="stereo-record" type="button" disabled>录制双目序列</button> <span class="muted">低速示教时按 <kbd>T</kbd> 开始或结束录制。</span>
             <span id="stereo-record-state" role="status"></span>
           </section>
           <section class="tool-card">
@@ -986,7 +996,7 @@
           <button id="data-refresh" type="button" class="button secondary">刷新数据状态</button>
           <p id="data-lock-state" class="sdk-state" role="status">正在读取…</p>
           <form id="data-lock-form" class="studio-stack">
-            <label id="data-current-pin-label" hidden>当前家长口令 <input id="data-pin" type="password" inputmode="numeric" pattern="[0-9]{4,12}" maxlength="12" autocomplete="off" disabled></label>
+            <label id="data-current-pin-label" hidden>当前家长口令 <input id="data-pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" maxlength="12" autocomplete="off" disabled></label>
             <label>新口令（6–12 位数字）<input id="data-new-pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" maxlength="12" autocomplete="new-password"></label>
             <div class="row">
               <button type="submit" id="data-unlock" class="button secondary" disabled>解锁</button>

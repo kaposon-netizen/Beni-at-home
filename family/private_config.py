@@ -58,8 +58,8 @@ def ensure_config(data_dir, *, destination=None, legacy_sdk=None):
             if template.get("schema_version") != 1:
                 raise ValueError("缺少有效的默认配置模板")
             if legacy_sdk is None:
-                legacy_sdk = (FAMILY.parent / "凭据json.md" if data_dir == FAMILY / "data"
-                              else data_dir / "beni-private.json")
+                env_legacy = os.environ.get("BENI_LEGACY_SDK_PATH", "").strip()
+                legacy_sdk = Path(env_legacy) if env_legacy else (data_dir / "beni-private.json")
             old = read_document(legacy_sdk)
             sdk = old.get("sdk", old)
             template["sdk"].update({k: sdk[k] for k in SDK_FIELDS if k in sdk})

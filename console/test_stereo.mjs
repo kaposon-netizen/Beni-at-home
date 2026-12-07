@@ -56,10 +56,23 @@ let onPresented, worker;
 const elements = {
   'stereo-video': {videoWidth:640,videoHeight:960,play:async()=>{},pause(){},
     requestVideoFrameCallback(callback){onPresented=callback;return 1;},cancelVideoFrameCallback(){}},
-  'stereo-pair': {getContext:()=>({drawImage(){}})},
-  'stereo-state': {}, 'stereo-save': {}, 'stereo-record': {}, 'stereo-record-state': {},
+  'stereo-pair': {getContext:()=>({drawImage(){}}),toBlob(callback){callback(new Blob(['png']));},
+    toDataURL:()=> 'data:image/png;base64,cG5n'},
+  'stereo-state': {}, 'stereo-save': {}, 'stereo-record': {}, 'stereo-record-state': {dataset:{}},
+  'navigation-stereo': {checked:true},
 };
-globalThis.document={getElementById:id=>elements[id]};
+const exports=[];
+const createURL=URL.createObjectURL, revokeURL=URL.revokeObjectURL;
+const OriginalReader=globalThis.FileReader;
+URL.createObjectURL=blob=>{exports.push(blob);return 'blob:offline';};
+URL.revokeObjectURL=()=>{};
+globalThis.FileReader=class {
+  async readAsDataURL(blob){
+    this.result='data:image/png;base64,'+Buffer.from(await blob.arrayBuffer()).toString('base64');
+    this.onload();
+  }
+};
+globalThis.document={getElementById:id=>elements[id],createElement:()=>({click(){}})};
 globalThis.RTCRtpScriptTransform=class {};
 globalThis.Worker=class { constructor(){worker=this;} terminate(){} };
 try {
@@ -78,11 +91,59 @@ try {
   onPresented(0,{rtpTimestamp:71});
   assert.doesNotMatch(elements['stereo-state'].textContent,/0\.200 ms/);
   assert.equal(session.summary().latest,null);
+  const pendingSnapshot=session.snapshot();
+  worker.onmessage({data:{rtp:70,timing:stereoSEI(bytes.buffer)}});
+  worker.onmessage({data:{rtp:71,timing:{...stereoSEI(bytes.buffer),right_mono_ns:String(t+100_000_000n)}}});
+  worker.onmessage({data:{rtp:71,timing:{...stereoSEI(bytes.buffer),left_seq:71}}});
+  assert.equal((await pendingSnapshot).left_seq,71);
+  elements['stereo-record'].onclick();
+  assert.equal(elements['stereo-record'].textContent,'结束并保存序列');
+  worker.onmessage({data:{rtp:72,timing:stereoSEI(bytes.buffer)}});
+  onPresented(0,{rtpTimestamp:72});
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  await tick();
+  assert.equal(elements['stereo-record-state'].dataset.ready,'false');
+  const received_at=Date.now()/1000;
+  const status={
+    Robot:{received_at,data:{robot_state:3,velocity:0,obstacle_dis:0,gimbal_angle:-7,abnormal_flags:0}},
+    Scheduler:{received_at,data:{is_paused:0,obstacle_avoidance_flags:11}},
+    Pmu:{received_at,data:{power_bits:1,soc:40}},
+  };
+  session.recordTelemetry(status);
+  session.recordTelemetry(status);
+  worker.onmessage({data:{rtp:72,timing:stereoSEI(bytes.buffer)}});
+  assert.equal(elements['stereo-record-state'].dataset.ready,'true');
+  session.telemetry(Array.from({length:4000},(_,batch_seq)=>({batch_seq,...(batch_seq===0?batches[0]:{})})));
+  assert.equal(elements['stereo-record'].textContent,'结束并保存序列');
+  await tick();
+  worker.onmessage({data:{rtp:73,timing:stereoSEI(bytes.buffer)}});
+  await new Promise(resolve=>setTimeout(resolve,60));
+  onPresented(0,{rtpTimestamp:73});
+  elements['stereo-record'].onclick();
+  await tick();
+  const data=await Promise.all(exports.map(async blob=>JSON.parse(await blob.text())));
+  assert.deepEqual(data.map(chunk=>chunk.frames.map(frame=>frame.rtp)),[[72],[73]]);
+  assert.deepEqual(data.map(chunk=>chunk.capture.segment),[0,1]);
+  assert.equal(data[0].capture.id,data[1].capture.id);
+  assert.deepEqual(data[0].batches[0].body_imu,batches[0].body_imu);
+  assert.equal(data[0].body_samples[0].obstacle_dis,0);
+  assert.equal(data[0].body_samples[0].gimbal_angle,-7);
+  assert.equal(data[0].body_samples[0].abnormal_flags,0);
+  assert.deepEqual(data[0].scheduler_samples,[{received_at_ms:received_at*1000,is_paused:0,obstacle_avoidance_flags:11}]);
+  assert.deepEqual(data[0].power_samples,[{received_at_ms:received_at*1000,power_bits:1,soc:40}]);
+  assert.equal(elements['stereo-record'].textContent,'录制双目序列');
+  onPresented(0,{rtpTimestamp:74});
+  const interruptedSnapshot=session.snapshot();
   session.close();
+  assert.equal(await interruptedSnapshot,null);
 } finally {
   delete globalThis.document;
   delete globalThis.RTCRtpScriptTransform;
   delete globalThis.Worker;
+  URL.createObjectURL=createURL;
+  URL.revokeObjectURL=revokeURL;
+  if (OriginalReader) globalThis.FileReader=OriginalReader;
+  else delete globalThis.FileReader;
 }
 
 // Capture can receive PNG callbacks and SEI in a different order than decoded pixels.
@@ -99,6 +160,10 @@ recording.batch({batch_seq:57,...batches[0]});
 recording.batch({batch_seq:60,...batches[0]});
 recording.batch({batch_seq:60,...batches[0]});
 recording.timing(100,timing);
+const desktopInput={sent_at:1000,sequence:2,axes:{forward:.12}};
+const bodySample={received_at_ms:1010,velocity:5,robot_state:3};
+recording.desktopInputs.push(desktopInput);
+recording.bodySamples.push(bodySample);
 const oldReader=globalThis.FileReader;
 globalThis.FileReader=class {
   async readAsDataURL(blob){
@@ -116,6 +181,9 @@ try {
   assert.deepEqual(data.frames.map(f=>[f.rtp,Buffer.from(f.png,'base64').toString()]),[[100,'0'],[101,'1']]);
   assert.deepEqual(data.frames.map(f=>f.left_seq),[10,11]);
   assert.deepEqual(data.batches,[{batch_seq:57,...batches[0]}, {batch_seq:60,...batches[0]}]);
+  assert.ok(data.frames.every(frame=>Number.isFinite(frame.presented_at_ms)));
+  assert.deepEqual(data.desktop_inputs,[desktopInput]);
+  assert.deepEqual(data.body_samples,[bodySample]);
   assert.equal(data.missing_batches,2);
   assert.equal(data.dropped_frames,2);
 } finally {

@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import suppress
 import hashlib
 import json
+import math
 import logging
 from pathlib import Path
 import re
@@ -21,9 +22,9 @@ from auth import validate_credentials, load_credentials, tls_context, check_tls
 from protocol import HEADERLESS_MESSAGES, TOPICS, encode, decode
 from sdk_protocol import REPLIES as SDK_REPLIES
 import sdk_tools
-from control import (DESKTOP_TURN_POWERS, MANEUVERS, STATE_TIMEOUT, VOICE_DRIVE_POWER, ControlState, ImageYawBudget,
+from control import (DESKTOP_TURN_POWERS, MANEUVERS, STATE_TIMEOUT, VOICE_DRIVE_POWER, VOICE_GIMBAL_OWNER, ControlState, ImageYawBudget,
                      ManeuverPulse, StopFrameResult, checked_input, control_gate, motion_power_safe, neutral_axes, pack_joystick)
-from family_bridge import attach_family
+from family_bridge import attach_family, dispatch as dispatch_family, load_map_route
 from gimbal_pitch import pitch_profile, remember_manual_pitch, validate_profile
 from spotlight import Spotlight
 from standstill import StandstillHistory
@@ -35,7 +36,15 @@ from family.private_config import conversation_language, config_path, SDK_FIELDS
 from family.activity_log import ActivityLog, activity_source
 
 LOG = logging.getLogger("beni")
-CONSOLE_VERSION = "1.0.0"
+CONSOLE_VERSION = "1.1.0"
+# Capture the navigation source fingerprint when this process loads. Static
+# browser assets are served separately and can change without a restart.
+NAVIGATION_SERVICE_REVISION = hashlib.sha256(b"".join(
+    (ROOT / name).read_bytes() for name in (
+        "server.py", "control.py", "family_bridge.py", "stereo_navigation.py",
+        "stereo_trajectory.py", "stereo_depth.py", "standstill.py",
+    )
+)).hexdigest()[:16]
 PREVIEW_IDLE_SECONDS = 30
 CONNECT_TIMEOUT_SECONDS = 25
 SIGNAL_FAILURE_COOLDOWN_SECONDS = 120
@@ -113,10 +122,14 @@ class Observer:
         self.navigation_request = None
         self.navigation_route = None
         self.navigation_lock = asyncio.Lock()
+        self.navigation_map_lock = asyncio.Lock()
+        self.navigation_map_request = None
         self.navigation_receiving_track = None
         self.navigation_fix = None
-        self.last_navigation_exposure = 0
-        self.sensor_batches = deque(maxlen=60)
+        self.last_navigation_exposures = (0, 0)
+        self.last_stereo_pose = None
+        self.sensor_batches = deque(maxlen=120)
+        self.navigation_sensor_history = deque(maxlen=300)
         self.stereo_probe_lock = asyncio.Lock()
         self.sensor_diagnostic = dict(subscribed=False, received=0, decode_errors=0,
                                       accepted=0, dropped_queue=0, forwarded=0, version_replies=0,
@@ -143,10 +156,13 @@ class Observer:
         self.fault_fresh_query_required_after = 0
         self.fault_retired_daemons = set()
         self.fault_refresh_task = None
+        self.fault_snapshot_fast_retry_used = False
         self.last_fault_query = 0.
         self.faults_pending = True
+        self.benign_fault_refresh_until = 0.
         self.preview = False
         self.preview_reason = None
+        self.preview_auto_close = True
         self.preview_deadline = 0
         self.preview_pending = None
         self.preview_requests = {}
@@ -177,9 +193,12 @@ class Observer:
         self.control_generation = 0
         self.last_confirmed_fold_lease = None
         self.manual_unplugged = False
+        self.navigation_unplugged = False
+        self.stereo_drive_owner = None
         self.bench_pose = None
         self.control_owner = "desktop"
         self.audit_axes = (0, 0, 0, 0)
+        self.teaching_wire_summary = None
         self.family_audio = None
         self.family_audio_lock = asyncio.Lock()
         self.connect_started = time.monotonic()
@@ -188,6 +207,7 @@ class Observer:
         self.answer_received = False
         self.signal_key = None
         self.signal_failure_recorded = False
+        self.signal_cooldown_blocked = False
         self.signal_diagnostic = {"events":[],"outcome":"not_started"}
         if power_only:
             self.signal_diagnostic["power_snapshot"] = {}
@@ -235,6 +255,13 @@ class Observer:
             await self.ws.send_json({"type": kind, **data})
 
     def save_signal_diagnostic(self,outcome,detail=""):
+        if self.signal_cooldown_blocked:
+            # This request never contacted the robot. Keep the failed offer's
+            # stage timings and transport evidence through fail() and close().
+            if self.signal_diagnostic["outcome"] != "cooldown":
+                self.audit("connection", "sdk_session", "cooldown", power_only=self.power_only)
+            self.signal_diagnostic.update(outcome="cooldown", detail=detail)
+            return
         if self.signal_diagnostic["outcome"] != outcome:
             self.audit("connection", "sdk_session", outcome, power_only=self.power_only,
                        stages=self.signal_diagnostic["events"], sent_topics=self.signal_diagnostic.get("published_topics", {}))
@@ -291,8 +318,12 @@ class Observer:
             name = "CameraAdmissionRsp"
         elif name == "VersionRsp" and self.pending.get(seq) == "SdkVersionRsp":
             name = "SdkVersionRsp"
+        if name == "Pmu" and time.time() - self.latest.get("Pmu", {}).get("received_at", 0) > 5:
+            self.manual_unplugged = False
+            self.navigation_unplugged = False
         if name == "Pmu" and data.get("power_bits") != 1:
             self.manual_unplugged = False
+            self.navigation_unplugged = False
         if name == "SensorBatch":
             if data.get("version") == 1:
                 data.setdefault("batch_seq", 0)  # Protobuf omits a valid zero sequence number.
@@ -303,6 +334,8 @@ class Observer:
                     if len(self.sensor_batches) == self.sensor_batches.maxlen:
                         self.sensor_diagnostic["dropped_queue"] += 1
                     self.sensor_batches.append(data)
+                    if self.navigation:
+                        self.navigation_sensor_history.append((self.sensor_diagnostic["accepted"], data))
             return
         if name == "VoiceLanguage":
             previous = self.latest.get(name, {}).get("data", {})
@@ -395,9 +428,19 @@ class Observer:
             if daemon == self.fault_daemon:
                 ready &= revision >= self.fault_revision and offset >= self.fault_offset
             if not ready or daemon in self.fault_retired_daemons:
+                if not self.faults_pending:
+                    self.audit("motion", "fault_gate", "pending", fault_report="snapshot",
+                               ret_code=data.get("ret_code"), recovery_state=data.get("recovery_state"),
+                               stale_revision=daemon == self.fault_daemon and revision < self.fault_revision,
+                               stale_offset=daemon == self.fault_daemon and offset < self.fault_offset,
+                               retired_daemon=daemon in self.fault_retired_daemons)
                 self.faults_pending = True
+                self.benign_fault_refresh_until = 0.
                 self.spawn(self.send("fault_pending"))
                 if watermark or self.fault_query_generation != self.fault_event_generation:
+                    self.schedule_fault_refresh()
+                elif not self.fault_snapshot_fast_retry_used:
+                    self.fault_snapshot_fast_retry_used = True
                     self.schedule_fault_refresh()
                 return
             if self.fault_daemon and self.fault_daemon != daemon:
@@ -407,6 +450,7 @@ class Observer:
             self.fault_daemon, self.fault_revision, self.fault_offset = daemon, revision, offset
             self.fault_event_watermark = None
             self.faults_pending = False
+            self.fault_snapshot_fast_retry_used = False
             data["faults"] = [{"code": f"0x{int(data['fault_codes'][i]):08X}",
                 "description": self.app["fault_names"].get(int(data["fault_codes"][i]), "未列出的故障"),
                 "severity": data["severities"][i], "instance": data["instance_ids"][i]}
@@ -439,7 +483,8 @@ class Observer:
         self.signal_key=hashlib.sha256(psk).digest()  # RAM only; never log a key or its fingerprint.
         cooldown=self.app.get("state",{}).get("sdp_cooldown",{})
         if cooldown.get("key")==self.signal_key and time.monotonic()<cooldown.get("until",0):
-            raise ValueError("上次 SDP 协商失败，已暂停同一凭据的连接尝试 120 秒；不会自动重试，请先查看信令诊断")
+            self.signal_cooldown_blocked = True
+            raise ValueError("上次向机身发送 SDP offer 后未收到应答，120 秒保护期内暂停连接。可查看上次信令诊断。")
         # Never retain full SDP: it contains temporary ICE secrets and private candidates.
         lines=offer.splitlines()
         self.signal_diagnostic["offer"]={"bytes":len(offer.encode()),
@@ -622,7 +667,7 @@ class Observer:
 
     async def check_preview_idle(self, now=None):
         now = time.monotonic() if now is None else now
-        if self.preview and self.preview_pending is None and now >= self.preview_deadline:
+        if self.preview_auto_close and self.preview and self.preview_pending is None and now >= self.preview_deadline:
             await self.set_preview(False, "idle")
 
     def observe_fault_event(self, data):
@@ -633,6 +678,7 @@ class Observer:
         if (daemon and daemon == self.fault_daemon and data.get("recovery_state") == 2
                 and revision <= self.fault_revision and offset <= self.fault_offset):
             return  # The current snapshot already includes this event.
+        prev_daemon, prev_offset = self.fault_daemon, self.fault_offset
         if daemon:
             watermark = self.fault_event_watermark
             if watermark and daemon == watermark[0]:
@@ -645,6 +691,19 @@ class Observer:
         self.fault_event_generation += 1
         if not daemon or data.get("recovery_state") != 2:
             self.fault_fresh_query_required_after = self.fault_event_generation
+        code = ((int(data.get("module_id", 0)) & 0xFFFF) << 16) | (int(data.get("fault_code", 0)) & 0xFFFF)
+        benign_event = (
+            daemon and daemon == prev_daemon and data.get("recovery_state") == 2
+            and int(data.get("offset", 0)) == prev_offset + 1
+            and (data.get("kind") == 2 or (int(data.get("severity", 99)) < 2 and code not in (0xF0010004, 0xF00A0002)))
+        )
+        if not self.faults_pending:
+            self.audit("motion", "fault_gate", "pending", fault_report="event",
+                       recovery_state=data.get("recovery_state"), severity=data.get("severity"),
+                       daemon_changed=bool(prev_daemon and daemon != prev_daemon))
+            self.benign_fault_refresh_until = (time.monotonic() + 1.5) if benign_event else 0.
+        elif not benign_event:
+            self.benign_fault_refresh_until = 0.
         self.faults_pending = True
         self.spawn(self.send("fault_pending"))
         self.schedule_fault_refresh()
@@ -689,6 +748,8 @@ class Observer:
                         zenoh_ms=self.zenoh_ms)
         if wake := self.app.get("voice_connect"):
             wake.finish(self, True)
+        if notify := self.app.get("notify_family_connected"):
+            self.spawn(notify())
         self.save_signal_diagnostic("ready")
         # A new robot session defaults to preview off. Never request enable here.
         await self.send("preview", enabled=False, reason="initial")
@@ -698,12 +759,65 @@ class Observer:
         self.spawn(self.family_audio_watchdog())
         self.spawn(self.spotlight.watchdog())
 
+    def navigation_unplugged_allowed(self):
+        return (self.navigation and self.navigation_unplugged and not self.closing
+                and self.control_owner == self.stereo_drive_owner and self.stereo_drive_owner is not None)
+
     def manual_unplugged_allowed(self):
         return self.manual_unplugged and self.control_owner in ("desktop", "parent:voice") and not self.stereo
 
-    def gate(self, **options):
-        options["confirmed_manual_unplugged"] = self.manual_unplugged_allowed()
-        return control_gate(self.latest, self.faults_pending, **options)
+    def desktop_stereo_teaching(self):
+        return self.stereo and self.navigation and self.control_owner == "desktop"
+
+    def stereo_teaching_unplugged_allowed(self):
+        return (self.desktop_stereo_teaching() and self.navigation_unplugged
+                and self.navigation_receiving_track is True and self.stereo_drive_owner is None
+                and not self.closing)
+
+    def stereo_teaching_blocker(self):
+        if not self.preview or self.preview_pending is not None or self.navigation_receiving_track is not True:
+            return "双目示教需要已就绪的双目预览"
+        if self.navigation_lock.locked() or self.stereo_drive_owner is not None:
+            return "双目导航正在使用控制权"
+        robot = self.latest.get("Robot", {}).get("data", {})
+        if robot.get("robot_state") != 3:
+            return "双目示教需要等机身起身"
+        speed = robot.get("velocity")
+        if type(speed) not in (int, float) or not math.isfinite(speed):
+            return "双目示教缺少有效的底盘速度"
+        if abs(speed) > 16:
+            return f"双目示教速度 {abs(speed):g} cm/s 超过 16 cm/s，已触发停机"
+        return None
+
+    def stereo_teaching_speed_scale(self, velocity):
+        speed = abs(velocity)
+        history = self.body_motion.samples
+        if len(history) >= 3:
+            first, middle, last = history[-3], history[-2], history[-1]
+            span = last.time - first.time
+            if (.12 <= span <= .30 and 0 <= time.monotonic() - last.time <= .20
+                    and last.speed_cm_s == velocity
+                    and first.speed_cm_s * velocity > 0
+                    and abs(first.speed_cm_s) < abs(middle.speed_cm_s) < speed):
+                # Two rising samples let the next transmitted frame back off
+                # before the measured speed reaches the neutral setpoint.
+                speed += min(4., .16 * (speed - abs(first.speed_cm_s)) / span)
+        return max(0., min(1., (13 - speed) / 6))
+
+    def navigation_voice_gimbal(self):
+        return (self.stereo and self.navigation
+                and (self.control_owner == VOICE_GIMBAL_OWNER or str(self.control_owner).startswith("auto:hunt:"))
+                and self.navigation_lock.locked() and not self.closing)
+
+    def gate(self, *, ignore_benign_fault_refresh=False, **options):
+        options["confirmed_manual_unplugged"] = (options.get("confirmed_manual_unplugged", False)
+                or self.manual_unplugged_allowed() or self.navigation_unplugged_allowed()
+                or self.stereo_teaching_unplugged_allowed()
+                or (self.control.image_yaw is not None and self.navigation_voice_gimbal() and self.navigation_unplugged))
+        pending_faults = self.faults_pending and not (
+            ignore_benign_fault_refresh and time.monotonic() < self.benign_fault_refresh_until
+        )
+        return control_gate(self.latest, pending_faults, **options)
 
     def record_yaw_front(self, expected):
         if type(expected) is not int or self.control.armed or self.preview or self.preview_pending is not None:
@@ -726,7 +840,9 @@ class Observer:
         return {"front_tenth_deg":reference,"samples":len(angles)}
 
     def yaw_test_gate(self, *, image=False):
-        if reason := self.gate(active=True):
+        voice_gimbal = image and self.navigation_voice_gimbal()
+        confirmed = (voice_gimbal and self.navigation_unplugged) or (image and self.manual_unplugged_allowed())
+        if reason := self.gate(active=True, confirmed_manual_unplugged=confirmed):
             return reason
         motion = self.body_motion.evaluate(time.monotonic())
         if motion["state"] not in ("still", "balancing"):
@@ -736,7 +852,7 @@ class Observer:
                 or tracking.get("data", {}).get("status") != 0):
             return "等待跟随空闲的设备回报"
         power = self.latest["Pmu"]["data"]
-        if not motion_power_safe(power.get("power_bits")) or power.get("soc", 0) < 20:
+        if (not motion_power_safe(power.get("power_bits")) and not (confirmed and power.get("power_bits") == 1)) or power.get("soc", 0) < 20:
             return "供电或电量状态不适合云台验证"
         try:
             mode = base64.b64decode(self.latest["Scheduler"]["data"]["sub_mode_state"], validate=True)
@@ -745,6 +861,8 @@ class Observer:
         if not mode or mode[0] != 0:
             return "未确认云台与底盘分离模式"
         if image:
+            if voice_gimbal:
+                return None
             return None if self.preview and self.preview_pending is None else "云台构图需要已确认开启的预览"
         angle = self.latest["Robot"]["data"].get("gimbal_angle")
         origin = self.control.yaw_origin
@@ -766,7 +884,7 @@ class Observer:
         await self.send("control", armed=self.control.armed,
             lease=self.control.lease if self.control.armed and self.control_owner == "desktop" else "",
             control_source=self.control_owner,
-            reason=self.control_reason, power=self.control.power, manual_unplugged=self.manual_unplugged_allowed(),
+            reason=self.control_reason, power=self.control.power, manual_unplugged=self.manual_unplugged_allowed() or self.navigation_unplugged,
             pose_pending=self.control.pose_pending,
             maneuver_pending=self.control.maneuver is not None,
             can_move=self.control.armed and self.gate(active=True) is None)
@@ -809,6 +927,26 @@ class Observer:
         finally:
             self.arm_busy = False
 
+    async def navigation_map_command(self, request_id):
+        try:
+            position = await dispatch_family(self, {"action": "navigation_map_position",
+                                                   "connection": self.bridge_connection})
+        except ValueError as exc:
+            await self.send("navigation_map_position", request_id=request_id, error=str(exc))
+        else:
+            await self.send("navigation_map_position", request_id=request_id, **position)
+
+    async def navigation_stand_command(self, revision):
+        try:
+            if revision != self.operator_revision:
+                raise ValueError("导航起身请求已撤销")
+            result = await dispatch_family(self, {"action": "navigation_stand", "owner": "parent:navigation-stand",
+                                                 "connection": self.bridge_connection})
+        except (ValueError, RuntimeError, TimeoutError) as error:
+            await self.send("navigation_stand_result", confirmed=False, message=str(error) or "导航起身超时")
+        else:
+            await self.send("navigation_stand_result", confirmed=result["confirmed"], message="机身已确认起身")
+
     async def arm_control_command(self, turn_power=.20):
         # SDP, telemetry and command responses share this same WebSocket.
         # Never block its receive loop while waiting for a robot response.
@@ -817,6 +955,10 @@ class Observer:
                 raise ValueError("请选择 20%、30% 或 35% 原地转向杆量")
             if self.control_owner != "desktop" and self.control.armed:
                 raise ValueError("另一控制端正在使用机身，请先结束当前控制")
+            if self.desktop_stereo_teaching():
+                if reason := self.stereo_teaching_blocker():
+                    raise ValueError(reason)
+                turn_power = .20
             layout = {"manual_params":self.desktop_manual_params} if self.desktop_manual_params is not None else {}
             await self.enable_control(turn_power=turn_power, **layout)
         except (ValueError, TimeoutError) as exc:
@@ -835,7 +977,12 @@ class Observer:
             scheduler = self.latest["Scheduler"]["data"]
             self.control.arm(locked=bool(scheduler.get("is_locked", 1)), turn_power=turn_power)
             self.control.pitch_stick = bool(self.pitch_needs_hold and pitch_profile(self).get("stick_v2"))
-            await self.report_control("遥控已接入当前手动模式。机身报告外部供电，运动受限。")
+            if self.stereo_teaching_unplugged_allowed():
+                await self.report_control("低速示教已启用，已采用本次连接的拔线离座确认。")
+            elif self.navigation_unplugged_allowed():
+                await self.report_control("已接入当前手动模式。双目导航已采用本次拔线离座确认，行驶前继续核对定位和避障距离。")
+            else:
+                await self.report_control("遥控已接入当前手动模式。机身报告外部供电，运动受限。")
             return
         if bench and not self.bench_pose_allowed(self.bench_pose):
             raise ValueError("现场姿态验证条件已失效")
@@ -880,6 +1027,13 @@ class Observer:
                 raise TimeoutError("上一帧摇杆传输仍未完成")
         state = self.control
         axes = neutral_axes() if stop or state.pose_pending else state.axes
+        if self.desktop_stereo_teaching() and (axes["forward"] or axes["turn"]):
+            velocity = self.latest["Robot"]["data"]["velocity"]
+            # Recompute at publish time, including ticks between browser inputs.
+            speed_scale = self.stereo_teaching_speed_scale(velocity)
+            max_forward = min(1., .08 / state.power) * speed_scale
+            axes = {**axes, "forward": max(-max_forward, min(max_forward, axes["forward"])),
+                    "turn": axes["turn"] * speed_scale}
         if state.yaw_origin is not None or state.image_yaw:
             axes = {**neutral_axes(), "yaw":max(-.40,min(.40,axes["yaw"])),
                     "pitch":axes["pitch"] if state.image_yaw and state.pitch_stick else 0.}
@@ -901,15 +1055,31 @@ class Observer:
             encode("Joystick", {"joystick": word}), encoding="application/protobuf",
             attachment=self.session_id, congestion_control=zenoh.CongestionControl.DROP))
         self.joystick_write = task
-        task.add_done_callback(self.joystick_written)
+        teaching = self.desktop_stereo_teaching() and (self.control.publishing or self.teaching_wire_summary is not None)
+        generation = self.control_generation
+        task.add_done_callback(lambda completed: self.joystick_written(
+            completed, word if teaching and generation == self.control_generation else None))
         await asyncio.wait_for(asyncio.shield(task), JOYSTICK_WRITE_TIMEOUT)
 
-    def joystick_written(self, task):
+    def joystick_written(self, task, teaching_word=None):
         if self.joystick_write is task:
             self.joystick_write = None
         if not task.cancelled() and task.exception() is None:
             topic = "app/cmd/rc/joystick"
             self.tx_counts[topic] = self.tx_counts.get(topic, 0) + 1
+            if teaching_word is not None:
+                forward, turn = teaching_word & 2047, (teaching_word >> 11) & 2047
+                if self.teaching_wire_summary is None:
+                    self.teaching_wire_summary = dict(frames=0, neutral_frames=0,
+                                                      forward_min=forward, forward_max=forward,
+                                                      turn_min=turn, turn_max=turn)
+                summary = self.teaching_wire_summary
+                summary["frames"] += 1
+                summary["neutral_frames"] += int(forward == turn == 1000)
+                summary["forward_min"] = min(summary["forward_min"], forward)
+                summary["forward_max"] = max(summary["forward_max"], forward)
+                summary["turn_min"] = min(summary["turn_min"], turn)
+                summary["turn_max"] = max(summary["turn_max"], turn)
 
     async def disable_control(self, reason="遥控已停用", *, emergency=False) -> StopFrameResult:
         self.control_generation += 1
@@ -921,7 +1091,7 @@ class Observer:
                            pending_pose=self.control.pose_pending)
             self.audit_axes = (0, 0, 0, 0)
             was_publishing = self.control.publishing and (emergency or not self.fold_release_ready())
-            if self.control.image_yaw:
+            if self.control.image_yaw and not emergency:
                 robot = self.latest.get("Robot", {})
                 scheduler = self.latest.get("Scheduler", {})
                 now = time.time()
@@ -955,6 +1125,9 @@ class Observer:
                 reason = "已撤销遥控授权，本次未发送暂停帧"
             if result is StopFrameResult.FAILED:
                 reason = self.fail_control_transport(emergency)
+            if self.teaching_wire_summary is not None:
+                self.audit("motion", "stereo_teaching_wire", result.value, **self.teaching_wire_summary)
+                self.teaching_wire_summary = None
         await self.report_control(reason)
         return result
 
@@ -994,6 +1167,14 @@ class Observer:
             if axes["yaw"] and (reason := self.yaw_test_gate()):
                 await self.disable_control(reason)
                 return
+        if self.desktop_stereo_teaching():
+            # Keep straight calibration runs straight. Allow low-gain pivoting
+            # with the forward axis released so the operator can line up a run.
+            max_forward = min(1., .08 / self.control.power)
+            forward = max(-max_forward, min(max_forward, axes["forward"]))
+            max_turn = min(1., .15 / self.control.turn_power)
+            turn = 0. if forward else max(-max_turn, min(max_turn, axes["turn"]))
+            axes = {**neutral_axes(), "forward": forward, "turn": turn}
         moving = any(axes.values())
         if reason := self.gate(active=moving):
             if moving:
@@ -1049,6 +1230,11 @@ class Observer:
                 and 0 <= time.time() - t.get("received_at", 0) <= 2
                 and t.get("data", {}).get("status") == 0)
 
+    def pose_unplugged_allowed(self):
+        bits = self.latest.get("Pmu", {}).get("data", {}).get("power_bits")
+        return (type(bits) is int and bits == 1
+                and (self.manual_unplugged_allowed() or self.navigation_unplugged_allowed()))
+
     async def pose(self, action, lease, *, release_after_fold=False):
         if not self.control.armed or lease != self.control.lease:
             raise ValueError("请先启用遥控")
@@ -1066,14 +1252,14 @@ class Observer:
         if self.control.maneuver is not None or time.monotonic() < self.control.maneuver_ready_at:
             raise ValueError("请等待跳跃或空翻冷却结束")
         self.control.axes = neutral_axes()
-        if not self.control.publishing and (self.bench_pose == action or self.manual_unplugged_allowed()):
+        if not self.control.publishing and (self.bench_pose == action or self.pose_unplugged_allowed()):
             # Establish the observed posture on this new lease before
             # changing bit 59. Arming alone emits no joystick frame.
             initial = (3, 0) if action == "fold" else (0, 1)
             for _ in range(5):
                 robot = self.latest["Robot"]["data"]
                 scheduler = self.latest["Scheduler"]["data"]
-                if (not (self.bench_pose_allowed(action) or (self.manual_unplugged_allowed() and self.gate(stand=True) is None)) or not self.control.armed
+                if (not (self.bench_pose_allowed(action) or (self.pose_unplugged_allowed() and self.gate(stand=True) is None)) or not self.control.armed
                         or self.control.lease != lease or self.control.publishing
                         or (robot.get("robot_state"), scheduler.get("is_locked")) != initial
                         or abs(robot.get("velocity", 999)) > 10):
@@ -1104,7 +1290,7 @@ class Observer:
                     if reason := self.gate():
                         raise ValueError(reason)
                     power = self.latest["Pmu"]["data"]
-                    if not motion_power_safe(power.get("power_bits")) and not self.bench_pose_allowed(action) and not (self.manual_unplugged_allowed() and power.get("power_bits") == 1):
+                    if not motion_power_safe(power.get("power_bits")) and not self.bench_pose_allowed(action) and not self.pose_unplugged_allowed():
                         raise ValueError("机身供电状态不适合继续姿态操作")
                     tracking = self.latest.get("Tracking", {})
                     if (not 0 <= time.time() - tracking.get("received_at", 0) <= 2
@@ -1135,7 +1321,8 @@ class Observer:
     def maneuver_power_gate(self):
         power = self.latest["Pmu"]["data"]
         bits = power.get("power_bits")
-        if not motion_power_safe(bits):
+        if not motion_power_safe(bits) and not (type(bits) is int and bits == 1
+                and self.control_owner == "desktop" and self.manual_unplugged_allowed()):
             if type(bits) is not int or not 0 <= bits <= 255:
                 return "特技已停用：机身供电状态无效"
             if bits & 2:
@@ -1212,7 +1399,9 @@ class Observer:
             self.last_confirmed_fold_lease = self.control.lease
             await self.disable_control("收纳已完成，遥控已释放")
             return
-        reason = self.gate()
+        reason = self.gate(ignore_benign_fault_refresh=True)
+        if not reason and self.desktop_stereo_teaching():
+            reason = self.stereo_teaching_blocker()
         if self.control.image_yaw:
             if reason := self.yaw_test_gate(image=True):
                 await self.disable_control(reason)
@@ -1237,7 +1426,7 @@ class Observer:
             reason = self.gate(active=True)
         if (not reason and self.control.pose_pending and not motion_power_safe(self.latest["Pmu"]["data"].get("power_bits"))
                 and not self.bench_pose_allowed(self.control.pose_pending)
-                and not (self.manual_unplugged_allowed() and self.latest["Pmu"]["data"].get("power_bits") == 1)):
+                and not self.pose_unplugged_allowed()):
             reason = "姿态操作期间机身供电状态发生变化"
         if self.control.expired(now):
             await self.disable_control("键盘心跳超时，遥控已停用", emergency=True)
@@ -1300,6 +1489,9 @@ class Observer:
 
     async def updates(self):
         while not self.closing:
+            if (self.manual_unplugged or self.navigation_unplugged) and time.time() - self.latest.get("Pmu", {}).get("received_at", 0) > 5:
+                self.manual_unplugged = False
+                self.navigation_unplugged = False
             await self.check_preview_idle()
             if self.sensor_batches:
                 batches = list(self.sensor_batches)
@@ -1309,7 +1501,7 @@ class Observer:
             await self.send("telemetry", groups=self.latest, messages=self.message_count,
                 server_time=time.time(), faults_pending=self.faults_pending,
                 sdk_tracking=self.spotlight.owner==sdk_tools.OWNER,
-                control={"armed": self.control.armed, "manual_unplugged": self.manual_unplugged_allowed(), "can_move": self.control.armed and self.gate(active=True) is None,
+                control={"armed": self.control.armed, "manual_unplugged": self.manual_unplugged_allowed() or self.navigation_unplugged, "can_move": self.control.armed and self.gate(active=True) is None,
                     "reason": self.control_reason, "pose_pending": self.control.pose_pending,
                     "maneuver_pending": self.control.maneuver is not None})
             if time.monotonic()-getattr(self,"last_fault_query",0)>=(10 if self.control.armed else 15):
@@ -1347,6 +1539,15 @@ class Observer:
         if self.power_only:
             self.mark_power_timing("cleanup_finished_ms")
         self.signal_diagnostic["published_topics"]=dict(self.tx_counts)
+        if (self.signal_started and self.offer_submitted_at is not None and not self.answer_received
+                and not self.signal_failure_recorded and time.monotonic() - self.offer_submitted_at >= 20):
+            self.signal_failure_recorded = True
+            self.app.get("state", {})["sdp_cooldown"] = {
+                "key": self.signal_key,
+                "until": time.monotonic() + SIGNAL_FAILURE_COOLDOWN_SECONDS,
+            }
+            self.save_signal_diagnostic("failed_before_answer", "客户端连接超时断开，未收到应答 SDP")
+            return
         outcome=self.signal_diagnostic["outcome"]
         self.save_signal_diagnostic("closed_after_ready" if outcome=="ready" else outcome,self.signal_diagnostic.get("detail",""))
 
@@ -1393,6 +1594,7 @@ async def socket_handler(request):
     ws = web.WebSocketResponse(heartbeat=15, max_msg_size=2 * 1024 * 1024)
     observer = Observer(app, ws, power_only=mode == "power", stereo=mode in ("stereo","navigation"))
     observer.navigation = mode == "navigation"
+    observer.preview_auto_close = request.query.get("preview_auto_close") != "0"
     app["state"]["observer"] = observer
     wake.attach(observer)
     try:
@@ -1408,20 +1610,23 @@ async def socket_handler(request):
             if message.type == WSMsgType.BINARY:
                 await observer.data_input(message.data)
             elif message.type == WSMsgType.TEXT:
-                command = json.loads(message.data)
+                try:
+                    command = json.loads(message.data)
+                    if not isinstance(command, dict):
+                        raise ValueError("消息格式无效")
+                except ValueError as exc:
+                    await observer.send("control_error", message=str(exc)[:180] or "消息格式无效")
+                    continue
                 kind = command.get("type")
                 if observer.power_only and kind not in ("offer", "channel_open", "stop"):
-                    raise ValueError("查电量期间仅接收电源状态")
+                    await observer.send("control_error", message="查电量期间仅接收电源状态")
+                    continue
                 if kind == "navigation_track":
                     if observer.navigation and type(command.get("available")) is bool:
                         observer.navigation_receiving_track = command["available"]
                     continue
-                if kind == "navigation_frame":
-                    pending = observer.navigation_request
-                    if observer.navigation and pending and command.get("request") == pending[0] and not pending[1].done():
-                        pending[1].set_result(command.get("frame"))
-                    continue
-                if observer.stereo and not (observer.navigation and kind == "control_halt") and kind not in ("offer", "channel_open", "preview", "preview_activity", "stop"):
+                if observer.stereo and not (observer.navigation and kind in ("control_halt", "confirm_manual_unplugged", "navigation_stand",
+                        "control_arm", "control_disarm", "control_input", "navigation_map_position")) and kind not in ("offer", "channel_open", "preview", "preview_activity", "preview_auto_close", "stop"):
                     continue
                 match kind:
                     case "offer":
@@ -1429,14 +1634,31 @@ async def socket_handler(request):
                     case "channel_open":
                         observer.spawn(observer.data_open())
                     case "preview":
+                        try:
+                            if type(command.get("enabled")) is not bool:
+                                raise ValueError("预览开关必须是布尔值")
+                            reason = command.get("reason", "manual")
+                            if reason not in ("manual", "hidden") or (reason == "hidden" and command["enabled"]):
+                                raise ValueError("预览开关原因不正确")
+                            await observer.set_preview(command["enabled"], reason)
+                        except ValueError as exc:
+                            await observer.send("control_error", message=str(exc))
+                    case "preview_auto_close":
                         if type(command.get("enabled")) is not bool:
-                            raise ValueError("预览开关必须是布尔值")
-                        reason = command.get("reason", "manual")
-                        if reason not in ("manual", "hidden") or (reason == "hidden" and command["enabled"]):
-                            raise ValueError("预览开关原因不正确")
-                        await observer.set_preview(command["enabled"], reason)
+                            await observer.send("control_error", message="预览自动关闭设置需要布尔值")
+                            continue
+                        observer.preview_auto_close = command["enabled"]
+                        if observer.preview_auto_close:
+                            observer.preview_activity()
                     case "preview_activity":
                         observer.preview_activity()
+                    case "navigation_stand":
+                        if observer.navigation and observer.stereo:
+                            observer.spawn(observer.navigation_stand_command(observer.operator_revision))
+                    case "navigation_map_position":
+                        request_id = command.get("request_id")
+                        if request_id is None or type(request_id) is int and 0 < request_id <= 2**53 - 1:
+                            observer.spawn(observer.navigation_map_command(request_id))
                     case "sdk_command":
                         observer.spawn(sdk_tools.run(observer,command))
                     case "sdk_hold":
@@ -1453,11 +1675,14 @@ async def socket_handler(request):
                                 case "confirm_manual_unplugged":
                                     if observer.control.armed or observer.arm_busy or observer.control_owner != "desktop":
                                         raise ValueError("请先停用遥控再确认机身供电")
-                                    if observer.gate() or observer.latest["Pmu"]["data"].get("power_bits") != 1:
+                                    if observer.gate(require_manual=False) or observer.latest["Pmu"]["data"].get("power_bits") != 1:
                                         raise ValueError("供电或机身状态已变化，请重新核对")
-                                    observer.manual_unplugged = True
+                                    if observer.navigation:
+                                        observer.navigation_unplugged = True
+                                    else:
+                                        observer.manual_unplugged = True
                                     observer.audit("motion", "manual_unplugged", "confirmed", power_bits=1)
-                                    await observer.report_control("本次连接已确认拔线离座，可以启用遥控")
+                                    await observer.report_control("本次连接已确认拔线离座")
                                 case "control_arm":
                                     observer.spawn(observer.arm_control_command(command.get("turn_power", .20)))
                                 case "control_disarm":
@@ -1490,7 +1715,7 @@ async def socket_handler(request):
                     case "stop":
                         break
                     case _:
-                        raise ValueError("不支持的操作")
+                        await observer.send("control_error", message="不支持的操作")
     except Exception as exc:
         await observer.send("error", message=str(exc)[:500])
     finally:
@@ -1503,7 +1728,7 @@ async def socket_handler(request):
 
 
 def create_app(credentials, ip_override=None, *, diagnostic_path=None, activity_dir=None, pitch_profile_path=None):
-    app = web.Application(middlewares=[local_only])
+    app = web.Application(middlewares=[local_only], client_max_size=4 * 1024 * 1024)
     app.on_response_prepare.append(browser_headers)
     app["credentials_path"], app["ip_override"] = credentials, ip_override
     app["diagnostic_path"] = diagnostic_path
@@ -1515,12 +1740,20 @@ def create_app(credentials, ip_override=None, *, diagnostic_path=None, activity_
         app["ip"], app["psk"] = load_credentials(credentials, ip_override)
     except (OSError, ValueError):
         app["ip"], app["psk"] = None, None
-    app["state"] = {"observer": None}
+    app["state"] = {"observer": None, "browser_bootstrapped": False}
     app["voice_connect"] = VoiceConnect()
+    app["browser_session_token"] = secrets.token_urlsafe(32)
     fault_table = ROOT.parent / "Beni-SDK/docs/HMS 故障码参考表.md"
     fault_text = fault_table.read_text() if fault_table.is_file() else ""
     app["fault_names"] = {int(code, 16): label.strip()
         for code, label in re.findall(r"\| (0x[0-9A-Fa-f]+) \| ([^|]+) \|", fault_text)}
+
+    async def saved_map(request):
+        try:
+            route, draft = await load_map_route(app["state"].get("observer"))
+        except (OSError, ValueError):
+            return web.json_response({"outline": None})
+        return web.json_response({"outline": route.map_outline(), "display_only": draft})
 
     async def info(request):
         ip = app["state"].get("ip", app["ip"])
@@ -1529,14 +1762,20 @@ def create_app(credentials, ip_override=None, *, diagnostic_path=None, activity_
                 ip, _ = load_credentials(credentials, ip_override)
             except (OSError, ValueError):
                 pass
-        return web.json_response({"ip": ip, "busy": bool(app["state"].get("observer")), "version": CONSOLE_VERSION})
+        return web.json_response({"ip": ip, "busy": bool(app["state"].get("observer")),
+                                  "version": CONSOLE_VERSION,
+                                  "navigation_service_revision": NAVIGATION_SERVICE_REVISION},
+                                 headers={"Cache-Control": "no-store"})
 
     async def language_setting(request):
         path = config_path(ROOT.parent / "family/data")
         if request.method == "POST":
             if request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType()
-            body = await request.json()
+            try:
+                body = await request.json()
+            except ValueError:
+                raise web.HTTPBadRequest(text="Invalid JSON") from None
             if not isinstance(body, dict) or body.get("language") not in ("en", "zh-CN"):
                 raise web.HTTPBadRequest(text="Unsupported language")
             with locked_update(path) as document:
@@ -1574,6 +1813,24 @@ def create_app(credentials, ip_override=None, *, diagnostic_path=None, activity_
             configured = False
         return web.json_response({"configured": configured})
 
+    async def navigation_frame_upload(request):
+        observer = app["state"].get("observer")
+        pending = getattr(observer, "navigation_request", None)
+        if (not pending or not observer.navigation or observer.closing
+                or pending[1].done() or request.headers.get("X-Beni-Frame-Request") != pending[0]):
+            raise web.HTTPNotFound()
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType()
+        try:
+            frame = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest() from None
+        if (app["state"].get("observer") is not observer or observer.closing
+                or observer.navigation_request is not pending or pending[1].done()):
+            raise web.HTTPConflict()
+        pending[1].set_result(frame)
+        return web.Response(status=204)
+
     async def project_readme(request):
         return web.FileResponse(ROOT / "static" / "project-guide.html")
 
@@ -1582,7 +1839,12 @@ def create_app(credentials, ip_override=None, *, diagnostic_path=None, activity_
         if filename not in ("index.html", "app.js", "keyboard.js", "video-limits.js", "family-feed.js",
                             "sdk-tools.js", "language.js", "credentials.js", "games.js", "stereo.js", "stereo-sei.js", "stereo-worker.js", "style.css", "beni-mascot.webp"):
             raise web.HTTPNotFound()
-        return web.FileResponse(ROOT / "static" / filename)
+        response = web.FileResponse(ROOT / "static" / filename)
+        if filename == "index.html":
+            app["state"]["browser_bootstrapped"] = True
+            response.set_cookie("beni_console_session", app["browser_session_token"],
+                                httponly=True, samesite="Strict", path="/")
+        return response
 
     async def shutdown(app):
         app["voice_connect"].close()
@@ -1599,12 +1861,14 @@ def create_app(credentials, ip_override=None, *, diagnostic_path=None, activity_
 
     app.router.add_get("/", asset)
     app.router.add_get("/api/info", info)
+    app.router.add_get("/api/navigation/map", saved_map)
     app.router.add_get("/api/settings/language", language_setting)
     app.router.add_post("/api/settings/language", language_setting)
     app.router.add_get("/api/settings/sdk", sdk_credentials)
     app.router.add_post("/api/settings/sdk", sdk_credentials)
     app.router.add_get("/project-readme", project_readme)
     app.router.add_get("/ws", socket_handler)
+    app.router.add_post("/api/navigation/frame", navigation_frame_upload)
     attach_family(app, ROOT)
     app.router.add_get("/{filename}", asset)
     app.on_shutdown.append(shutdown)

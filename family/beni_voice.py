@@ -29,13 +29,21 @@ def read_pcm(path):
         return array("h", src.readframes(src.getnframes()))
 
 
+def synthesis_text(text):
+    # Title and quotation marks are visual delimiters. The voice model can
+    # vocalize an unmatched opening quote instead of continuing the sentence.
+    text = text.translate(str.maketrans("", "", "《》「」『』“”"))
+    text = re.sub(r'(?<![0-9])"', "", text)
+    return re.sub(r"(?<=[\u3400-\u9fff])[:：](?=[\u3400-\u9fff])", "，", text)
+
+
 def model_chunks(model, text, *, stream=False, tone=None):
     import mlx.core as mx
 
     mx.random.seed(42)
     english = conversation_language() == "en"
     instruction = "A warm, gentle young voice speaking natural English at a steady pace." if english else VOICE
-    return model.generate_voice_design(text=text, language="English" if english else "Chinese", instruct=instruction + (tone or ""), temperature=.5,
+    return model.generate_voice_design(text=synthesis_text(text) if not english else text, language="English" if english else "Chinese", instruct=instruction + (tone or ""), temperature=.5,
                                        max_tokens=min(750, 48 + 7 * len(text)), stream=stream,
                                        streaming_interval=STREAMING_INTERVAL_SECONDS)
 

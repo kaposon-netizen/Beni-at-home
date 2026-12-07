@@ -142,25 +142,28 @@ def create_gateway(root=ROOT):
             if not auth:
                 raise web.HTTPServiceUnavailable(text="家庭服务正在启动")
             headers.update({"X-Beni-Gateway-Peer":str(peer),"X-Beni-Gateway-Auth":auth})
-        async with aiohttp.ClientSession(trust_env=False) as client:
-            async with client.request(request.method,f"http://127.0.0.1:{int(os.environ.get('BENI_FAMILY_PORT', '8770'))}/api/remote/"+suffix,
-                data=await request.read(),headers=headers,
-                allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=60 if suffix in ("voice/ask","practice/speak") else 35 if video or suffix in ("practice/start","practice/finish") else 10)) as response:
-                if 300 <= response.status < 400:
-                    raise web.HTTPBadGateway()
-                if suffix == "state" and response.status not in observed_state_statuses:
-                    observed_state_statuses.add(response.status)
-                    LOG.info("小方机状态请求收到家庭服务回执 HTTP %d", response.status)
-                if video and response.status==200:
-                    stream=web.StreamResponse(headers={"Content-Type":"video/mp4","Cache-Control":"no-store",
-                                                       "X-Content-Type-Options":"nosniff"})
-                    await stream.prepare(request)
-                    async for chunk in response.content.iter_chunked(65536):
-                        await stream.write(chunk)
-                    return stream
-                return web.Response(body=await response.read(),status=response.status,
-                    headers={"Content-Type":response.headers.get("Content-Type","application/json"),"Cache-Control":"no-store"})
+        try:
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                async with client.request(request.method,f"http://127.0.0.1:{int(os.environ.get('BENI_FAMILY_PORT', '8770'))}/api/remote/"+suffix,
+                    data=await request.read(),headers=headers,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=60 if suffix in ("voice/ask","practice/speak") else 35 if video or suffix in ("practice/start","practice/finish") else 10)) as response:
+                    if 300 <= response.status < 400:
+                        raise web.HTTPBadGateway()
+                    if suffix == "state" and response.status not in observed_state_statuses:
+                        observed_state_statuses.add(response.status)
+                        LOG.info("小方机状态请求收到家庭服务回执 HTTP %d", response.status)
+                    if video and response.status==200:
+                        stream=web.StreamResponse(headers={"Content-Type":"video/mp4","Cache-Control":"no-store",
+                                                           "X-Content-Type-Options":"nosniff"})
+                        await stream.prepare(request)
+                        async for chunk in response.content.iter_chunked(65536):
+                            await stream.write(chunk)
+                        return stream
+                    return web.Response(body=await response.read(),status=response.status,
+                        headers={"Content-Type":response.headers.get("Content-Type","application/json"),"Cache-Control":"no-store"})
+        except (aiohttp.ClientError, TimeoutError):
+            return web.json_response({"error": "家庭服务暂不可用，请稍后重试"}, status=503)
 
     app.router.add_get("/health",health)
     app.router.add_route("*","/api/remote/{path:.*}",proxy)

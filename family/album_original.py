@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 
 from aiohttp import web
@@ -12,8 +13,9 @@ MAX_ORIGINAL = 4 * 1024**3
 
 
 async def run_media(tool, *args):
+    binary = shutil.which(tool) or ("/opt/homebrew/bin/" + tool)
     process = await asyncio.create_subprocess_exec(
-        "/opt/homebrew/bin/" + tool, "-v", "error", *args,
+        binary, "-v", "error", *args,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
         out, _ = await asyncio.wait_for(process.communicate(), 300)
@@ -45,7 +47,7 @@ async def import_original(request, hub):
                 count += len(chunk)
                 if count > MAX_ORIGINAL:
                     raise ValueError("单段原片超过 4 GiB")
-                stream.write(chunk)
+                await asyncio.to_thread(stream.write, chunk)
         # Force the container and permit only local-file input. Never follow playlists.
         opts = ("-protocol_whitelist","file","-f","mov")
         meta = json.loads(await run_media("ffprobe", *opts, "-select_streams","V:0",

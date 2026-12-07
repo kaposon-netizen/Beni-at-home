@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
@@ -17,8 +18,10 @@ from route_replay import replay_route
 
 
 def sample_windows(path, count):
+    ffprobe = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+    ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
     duration = float(subprocess.check_output([
-        "/opt/homebrew/bin/ffprobe", "-v", "error", "-show_entries", "format=duration",
+        ffprobe, "-v", "error", "-show_entries", "format=duration",
         "-of", "csv=p=0", str(path),
     ], timeout=10))
     if duration < 1:
@@ -28,7 +31,7 @@ def sample_windows(path, count):
         midpoint = max(.3, min(duration - .35, anchor))
         times = [midpoint - .25, midpoint, midpoint + .25]
         yield times[-1], [subprocess.check_output([
-            "/opt/homebrew/bin/ffmpeg", "-nostdin", "-v", "error", "-ss", f"{stamp:.3f}",
+            ffmpeg, "-nostdin", "-v", "error", "-ss", f"{stamp:.3f}",
             "-i", str(path), "-frames:v", "1", "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "3", "pipe:1",
         ], timeout=10) for stamp in times]
 
