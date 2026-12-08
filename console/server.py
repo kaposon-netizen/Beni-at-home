@@ -36,7 +36,7 @@ from family.private_config import conversation_language, config_path, SDK_FIELDS
 from family.activity_log import ActivityLog, activity_source
 
 LOG = logging.getLogger("beni")
-CONSOLE_VERSION = "1.1.0"
+CONSOLE_VERSION = "1.2.0"
 # Capture the navigation source fingerprint when this process loads. Static
 # browser assets are served separately and can change without a restart.
 NAVIGATION_SERVICE_REVISION = hashlib.sha256(b"".join(

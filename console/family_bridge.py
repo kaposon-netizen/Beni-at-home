@@ -1485,7 +1485,7 @@ def attach_family(app, root):
         # This route is on the Mac-only port, never forwarded to the Android.
         if not path or ".." in path or path.startswith("remote/"):
             raise web.HTTPNotFound()
-        allowed = ("state", "capabilities", "autophoto", "connection", "demo", "pairing", "clients", "children", "chat", "director", "feed", "frame", "capture", "moments", "speak", "scene", "household", "expression", "room-mic", "dialogue", "identity-enrollment", "companion", "data")
+        allowed = ("state", "capabilities", "autophoto", "connection", "demo", "pairing", "clients", "children", "chat", "director", "feed", "frame", "capture", "moments", "speak", "scene", "household", "embodied", "expression", "room-mic", "dialogue", "identity-enrollment", "companion", "data")
         if path.split("/")[0] not in (*allowed, "accessories", "memory", "todo", "media", "journal", "journal-media", "studio"):
             raise web.HTTPNotFound()
         if request.method not in {"GET", "HEAD", "POST"}:

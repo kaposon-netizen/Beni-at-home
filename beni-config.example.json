@@ -20,6 +20,7 @@
   },
   "cloud_defaults": {
     "enabled": false,
+    "provider": "ark",
     "model": "",
     "voice_model": "",
     "api_key": "",

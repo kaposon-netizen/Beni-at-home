@@ -1,6 +1,7 @@
 """Private, owner-managed configuration for the local AI console."""
 from private_config import conversation_language
 import json
+import math
 import re
 import tempfile
 from pathlib import Path
@@ -51,7 +52,47 @@ def local_model_name(value):
 
 
 def skill_phrase(text):
-    return text.strip().rstrip("。？！?!～").casefold()
+    return text.strip().rstrip("。？！?!～").casefold() if isinstance(text, str) else ""
+
+
+def _valid_saved_local_model(value):
+    if not isinstance(value, str):
+        return ""
+    try:
+        return local_model_name(value)
+    except ValueError:
+        return ""
+
+
+def _valid_saved_model_id(value):
+    if not isinstance(value, str):
+        return ""
+    try:
+        return model_name(value)
+    except ValueError:
+        return ""
+
+
+def _valid_custom_skill(row):
+    if not isinstance(row, dict):
+        return None
+    sid, name, trigger = row.get("id"), row.get("name"), row.get("trigger")
+    kind, text, enabled = row.get("kind"), row.get("text"), row.get("enabled")
+    if (
+        not all(isinstance(v, str) and v.strip() for v in (sid, name, trigger, text))
+        or kind not in ("reply", "prompt")
+        or type(enabled) is not bool
+        or not skill_phrase(trigger)
+    ):
+        return None
+    return {
+        "id": sid.strip(),
+        "name": name.strip()[:30],
+        "trigger": trigger.strip()[:60],
+        "kind": kind,
+        "text": text.strip()[:240],
+        "enabled": enabled,
+    }
 
 
 class Studio:
@@ -95,7 +136,25 @@ class Studio:
 
     @property
     def persona(self):
-        return {**DEFAULT_PERSONA, **self.data.get("persona", {})}
+        raw = self.data.get("persona")
+        saved = raw if isinstance(raw, dict) else {}
+        profile = dict(DEFAULT_PERSONA)
+        if isinstance(saved.get("name"), str) and re.fullmatch(
+            r"[\u4e00-\u9fff]{2,8}|[A-Za-z][A-Za-z0-9]{1,11}", saved["name"].strip()
+        ):
+            profile["name"] = saved["name"].strip()
+        if isinstance(saved.get("character"), str):
+            profile["character"] = saved["character"].strip()[:400]
+        tone = saved.get("tone")
+        if isinstance(tone, str) and tone in VOICE_TONES:
+            profile["tone"] = tone
+        rate = saved.get("rate")
+        if type(rate) in (float, int) and math.isfinite(rate) and .85 <= rate <= 1.15:
+            profile["rate"] = round(rate, 2)
+        role = saved.get("role")
+        if isinstance(role, str) and role in ROLES:
+            profile["role"] = role
+        return profile
 
     def system(self, prompt):
         profile = self.persona
@@ -112,9 +171,15 @@ class Studio:
         tone = body.get("tone")
         rate = body.get("rate")
         role = body.get("role", "companion")
-        if tone not in VOICE_TONES or type(rate) not in (float, int) or not .85 <= rate <= 1.15:
+        if (
+            not isinstance(tone, str)
+            or tone not in VOICE_TONES
+            or type(rate) not in (float, int)
+            or not math.isfinite(rate)
+            or not .85 <= rate <= 1.15
+        ):
             raise ValueError("音色或语速超出支持范围")
-        if role not in ROLES:
+        if not isinstance(role, str) or role not in ROLES:
             raise ValueError("请选择可用的人设预设")
         self.save("persona", {"name": name, "character": text_value(body.get("character"), 400),
                               "tone": tone, "rate": round(rate, 2), "role": role})
@@ -122,16 +187,42 @@ class Studio:
 
     @property
     def models(self):
-        config = {"local": "", "vision": "", "voice": "", "mode": "hybrid", "provider": "existing",
-                  "cloud_model": "", "cloud_voice": "", "api_key": "", **self.data.get("models", {})}
-        if config["provider"] == "local":
-            config.update(mode="local", provider="existing")
+        raw_models = self.data.get("models")
+        saved = raw_models if isinstance(raw_models, dict) else {}
+        raw_provider = saved.get("provider")
+        raw_mode = saved.get("mode")
+        if raw_provider == "local":
+            mode = "local"
+            provider = "existing"
+        else:
+            mode = raw_mode if isinstance(raw_mode, str) and raw_mode in ("hybrid", "local") else "hybrid"
+            provider = (
+                raw_provider
+                if isinstance(raw_provider, str) and raw_provider in ("existing", *CLOUD_PROVIDERS)
+                else "existing"
+            )
+        raw_key = saved.get("api_key")
+        api_key = (
+            raw_key.strip()
+            if isinstance(raw_key, str) and 12 <= len(raw_key.strip()) <= 512
+            and not any(c.isspace() or ord(c) >= 127 for c in raw_key.strip())
+            else ""
+        )
+        local_vals = {k: _valid_saved_local_model(saved.get(k)) for k in ("local", "vision", "voice")}
         # Older installations could pick separate models for each task.
         # Preserve a single explicit choice; conflicting legacy overrides use the shared default.
-        choices = {config[k] for k in ("local", "vision", "voice") if config[k]}
+        choices = {v for v in local_vals.values() if v}
         shared = choices.pop() if len(choices) == 1 else ""
-        config.update(local=shared, vision=shared, voice=shared)
-        return config
+        return {
+            "local": shared,
+            "vision": shared,
+            "voice": shared,
+            "mode": mode,
+            "provider": provider,
+            "cloud_model": _valid_saved_model_id(saved.get("cloud_model")),
+            "cloud_voice": _valid_saved_model_id(saved.get("cloud_voice")),
+            "api_key": api_key,
+        }
 
     def model_settings(self, body):
         old = self.models
@@ -139,7 +230,7 @@ class Studio:
         mode = body.get("mode", old["mode"])
         if provider == "local" and "mode" not in body:
             mode, provider = "local", old["provider"]
-        if mode not in ("hybrid", "local"):
+        if not isinstance(mode, str) or mode not in ("hybrid", "local"):
             raise ValueError("请选择回答模式")
         if not isinstance(provider, str) or provider not in ("existing", *CLOUD_PROVIDERS):
             raise ValueError("请选择云端服务商")
@@ -168,20 +259,39 @@ class Studio:
             return None
         if config["provider"] == "existing":
             return original
+        if not config.get("cloud_model") or not config.get("api_key"):
+            return None
         return ArkAgent(config["cloud_model"], config["api_key"], voice_model=config["cloud_voice"] or None,
                         provider=config["provider"])
 
     def skill_enabled(self, skill):
-        return skill not in self.data.get("skills", {}).get("disabled", [])
+        if not isinstance(skill, str):
+            return False
+        raw_skills = self.data.get("skills")
+        disabled = raw_skills.get("disabled", []) if isinstance(raw_skills, dict) else []
+        disabled_set = {x for x in disabled if isinstance(x, str)} if isinstance(disabled, list) else set()
+        return skill not in disabled_set
 
     def skill_list(self):
+        raw_skills = self.data.get("skills")
+        custom = raw_skills.get("custom", []) if isinstance(raw_skills, dict) else []
+        valid_custom = [
+            cleaned
+            for row in (custom if isinstance(custom, list) else [])
+            if (cleaned := _valid_custom_skill(row)) is not None
+        ]
         return {"builtin": [{"id": key, "name": name, "description": desc, "example": example,
                              "enabled": self.skill_enabled(key)} for key, name, desc, example in BUILTIN_SKILLS],
-                "custom": self.data.get("skills", {}).get("custom", [])}
+                "custom": valid_custom}
 
     def custom_skill(self, text):
+        if not isinstance(text, str):
+            return None
+        target = skill_phrase(text)
+        if not target:
+            return None
         return next((skill for skill in self.skill_list()["custom"]
-                     if skill["enabled"] and skill_phrase(skill["trigger"]) == skill_phrase(text)), None)
+                     if skill["enabled"] and skill_phrase(skill["trigger"]) == target), None)
 
     def edit_skill(self, body):
         skills = self.skill_list()

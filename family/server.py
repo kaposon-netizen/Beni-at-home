@@ -69,6 +69,7 @@ from studio import Studio, DEFAULT_PERSONA
 from record_search import plan_search
 from object_hunt import ObjectHunt
 from guardian import HouseholdGuardian
+from embodied_service import EmbodiedRuntimeHub
 from voice_input import transcribe_pcm
 
 _DEFAULT_SPEAK_PCM = speak_pcm
@@ -90,7 +91,7 @@ BRIDGE_EVENTS = {
 }
 REQUEST_EVENTS = {
     "autophoto": "capture", "director": "capture", "capture": "capture", "moments": "capture",
-    "scene": "observation", "journal": "observation", "household": "navigation", "expression": "lights",
+    "scene": "observation", "journal": "observation", "household": "navigation", "embodied": "navigation", "expression": "lights",
     "identity-enrollment": "settings", "studio": "settings", "companion": "settings", "clients": "accessory",
     "pairing": "accessory", "children": "profile", "memory": "profile", "todo": "profile",
     "dialogue": "voice", "speak": "voice", "room-mic": "voice", "chat": "chat",
@@ -223,6 +224,7 @@ class Hub:
         self.guardian = HouseholdGuardian(self)
         self.data_manager = DataManager(self.root, self.store, self.activity)
         self.hunt = ObjectHunt(self)
+        self.embodied = EmbodiedRuntimeHub(self)
         self.remote_photo_session = None
         self.remote_photo_lock = asyncio.Lock()
         self.practice = SharePractice(self.root)
@@ -466,8 +468,8 @@ class Hub:
         finally:
             self.scene_query_active = False
 
-    async def wait_preview_frame(self, since=0.):
-        until = time.monotonic() + 2.2
+    async def wait_preview_frame(self, since=0., *, timeout=2.2):
+        until = time.monotonic() + timeout
         while True:
             frame = self.fresh_preview_frame()
             if frame and frame[0] >= since:
@@ -1063,6 +1065,13 @@ class Hub:
         self.records.enqueue(mid, files)
         log_frames = clip_window(event_at, [*self.journal.frames, *pre_frames, *self.frames])
         self.journal.enqueue(mid, log_frames, archived_video="clip.mp4" in files, album=True)
+        audit_files = list(files)
+
+        async def _audit_moment_bg():
+            with suppress(Exception):
+                await self.embodied.audit_saved_moment(mid, folder, audit_files)
+
+        self.spawn(_audit_moment_bg())
         return mid
 
     async def encode_preview_clip(self, path, frames, *, fixed_fps=None):
@@ -2142,7 +2151,7 @@ class Hub:
                 frame = self.fresh_preview_frame()
                 if frame is not None:
                     return frame
-                with suppress(Exception):
+                with suppress(aiohttp.ClientError, OSError, RuntimeError, TimeoutError, ValueError):
                     state = await self.bridge("state")
                     if state.get("connected") and state.get("preview") and not state.get("preview_pending"):
                         since = time.monotonic() - 0.5
@@ -2331,6 +2340,8 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
             return
         route, *suffix = parts
         category = REQUEST_EVENTS.get(route)
+        if route == "embodied" and tuple(suffix) in (("pcp", "framing"), ("pcp", "dock"), ("preflight",)):
+            return
         if route == "remote":
             if tuple(suffix) in (("voice", "pcm"), ("frame",), ("state",)):
                 return
@@ -2361,9 +2372,14 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
             details["enabled"] = body["enabled"]
         hub.activity.record(category, route, source, "completed" if response.status < 400 else "failed", **details)
 
+    def _reject_nonstandard_json_constant(token):
+        raise ValueError(f"Unsupported JSON constant: {token}")
+
     async def json_object(request, message="请求格式无效"):
         try:
-            body = await request.json()
+            body = await request.json(
+                loads=lambda raw: json.loads(raw, parse_constant=_reject_nonstandard_json_constant)
+            )
         except ValueError:
             raise web.HTTPBadRequest(
                 text=json.dumps({"error": "请求 JSON 格式无效"}, ensure_ascii=False),
@@ -2407,7 +2423,7 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
             "Content-Security-Policy": "default-src 'self'; object-src 'none'; base-uri 'none'; "
             "form-action 'self'; frame-ancestors 'none'; img-src 'self' blob:; media-src 'self' blob:"})
 
-    app = web.Application(middlewares=[guard], client_max_size=1024*1024+1024)
+    app = web.Application(middlewares=[guard], client_max_size=4*1024*1024)
     app.on_response_prepare.append(private_headers)
     app["hub"] = hub
 
@@ -2684,20 +2700,40 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
             if request.method == "POST":
                 if hub.dialogue.active or app["chat_lock"].locked() or hub.question_lock.locked():
                     raise ValueError("请先结束对话")
-                fields = {"api_key", "tts_app_id", "tts_token", "model", "voice_model", "voice_tts", "enabled"}
+                fields = {"api_key", "tts_app_id", "tts_token", "model", "voice_model", "voice_tts", "provider", "enabled"}
                 if not set(body) <= fields or type(body.get("enabled", False)) is not bool:
                     raise ValueError("配置格式无效")
                 with locked_update(hub.studio.private_path) as document:
-                    config = dict(document.get("cloud_defaults", {}))
+                    raw_old = document.get("cloud_defaults")
+                    old_config = dict(raw_old) if isinstance(raw_old, dict) else {}
+                    old_provider = (
+                        old_config["provider"].strip()
+                        if isinstance(old_config.get("provider"), str) and old_config["provider"].strip()
+                        else "ark"
+                    )
+                    config = dict(old_config)
                     for field, value in body.items():
                         if field == "enabled":
                             config[field] = value
                         elif isinstance(value, str) and len(value) <= 512 and value.isprintable():
-                            config[field] = value.strip()
-                        elif value == "":
-                            config.pop(field, None)
+                            if value.strip():
+                                config[field] = value.strip()
+                            else:
+                                config.pop(field, None)
                         else:
                             raise ValueError("配置格式无效")
+                    new_provider = (
+                        config["provider"].strip()
+                        if isinstance(config.get("provider"), str) and config["provider"].strip()
+                        else "ark"
+                    )
+                    if new_provider not in CLOUD_PROVIDERS:
+                        raise ValueError("配置格式无效")
+                    if new_provider != old_provider:
+                        # Never carry over API keys, model IDs, or TTS credentials across providers.
+                        for scoped in ("api_key", "model", "voice_model", "voice_tts", "tts_app_id", "tts_token"):
+                            if scoped not in body or not (isinstance(body[scoped], str) and body[scoped].strip()):
+                                config.pop(scoped, None)
                     try:
                         updated = configured_cloud_agent(config)
                     except (ValueError, TypeError, AttributeError):
@@ -3540,8 +3576,50 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
     app.router.add_post("/api/accessories/lt1/display", lt1_material)
     app.router.add_post("/api/accessories/lt1/material", lt1_material)
     app.router.add_post("/api/expression",expression)
+    def _strict_json_response(payload):
+        return web.json_response(
+            payload,
+            dumps=lambda obj: json.dumps(obj, ensure_ascii=False, allow_nan=False),
+        )
+
+    async def embodied_status(request):
+        parent(request)
+        return _strict_json_response(hub.embodied.status())
+
+    async def embodied_profiles(request):
+        parent(request)
+        return _strict_json_response(hub.embodied.profiles_payload())
+
+    async def embodied_validate_graph(request):
+        parent(request)
+        return _strict_json_response(hub.embodied.validate_graph_payload(await json_object(request)))
+
+    async def embodied_preflight(request):
+        parent(request)
+        body = await json_object(request)
+        return _strict_json_response(await asyncio.to_thread(hub.embodied.preflight_payload, body))
+
+    async def embodied_pcp_reparam(request):
+        parent(request)
+        return _strict_json_response(hub.embodied.reparam_pcp(await json_object(request)))
+
+    async def embodied_pcp_framing(request):
+        parent(request)
+        return _strict_json_response(hub.embodied.step_framing_pcp(await json_object(request)))
+
+    async def embodied_pcp_dock(request):
+        parent(request)
+        return _strict_json_response(hub.embodied.step_dock_pcp(await json_object(request)))
+
     app.router.add_get("/api/companion/settings",companion_settings)
     app.router.add_post("/api/companion/settings",companion_settings)
+    app.router.add_get("/api/embodied/status", embodied_status)
+    app.router.add_get("/api/embodied/profiles", embodied_profiles)
+    app.router.add_post("/api/embodied/validate-graph", embodied_validate_graph)
+    app.router.add_post("/api/embodied/preflight", embodied_preflight)
+    app.router.add_post("/api/embodied/pcp/reparam", embodied_pcp_reparam)
+    app.router.add_post("/api/embodied/pcp/framing", embodied_pcp_framing)
+    app.router.add_post("/api/embodied/pcp/dock", embodied_pcp_dock)
     app.router.add_get("/api/studio/{section}", studio)
     app.router.add_post("/api/studio/{section}", studio)
 
@@ -3551,6 +3629,20 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
         async def expire_motion_samples():
             while True:
                 await asyncio.to_thread(hub.activity.prune_motion_samples)
+                retention = hub.data_manager.retention()
+                now_ts = time.time()
+                if retention.get("logs", 0):
+                    await asyncio.to_thread(
+                        hub.embodied.recorder.prune_episodes,
+                        before=now_ts - retention["logs"] * 86400,
+                        exclude_prefixes=("moment_",),
+                    )
+                if retention.get("album", 0):
+                    await asyncio.to_thread(
+                        hub.embodied.recorder.prune_episodes,
+                        before=now_ts - retention["album"] * 86400,
+                        prefixes=("moment_",),
+                    )
                 await asyncio.sleep(15 * 60)
 
         hub.spawn(expire_motion_samples())
@@ -3566,7 +3658,8 @@ def create_app(root=DATA, brain=None, *, fast_vision_gate=False, cloud_agent=Non
             hub.standby.start(open_voice, hub.voice_available)
     async def cleanup(app):
         await hub.close()
-        await hub.brain.worker.close()
+        if hasattr(hub.brain, "worker"):
+            await hub.brain.worker.close()
         if cloud_agent and hasattr(cloud_agent, "close_voice"):
             await cloud_agent.close_voice()
         hub.activity.record("service", "family", "family", "stopped")

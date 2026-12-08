@@ -85,9 +85,7 @@ def chassis_floor_height(points):
     return floor
 
 
-def corridor_evidence(depth, camera, left_to_body):
-    """Separate observed floor, raised returns and missing evidence in chassis coordinates."""
-    row, col, z, points = chassis_depth_points(depth, camera, left_to_body)
+def _corridor_evidence_from_points(row, col, z, points):
     right, down, forward = points.T
     floor = chassis_floor_height(points)
     if floor is None:
@@ -112,6 +110,12 @@ def corridor_evidence(depth, camera, left_to_body):
                 floor_cells=floor_cells, elevated_cells=elevated_cells, unknown_cells=30-len(observed_cells))
 
 
+def corridor_evidence(depth, camera, left_to_body):
+    """Separate observed floor, raised returns and missing evidence in chassis coordinates."""
+    row, col, z, points = chassis_depth_points(depth, camera, left_to_body)
+    return _corridor_evidence_from_points(row, col, z, points)
+
+
 def _imu_level_axes(accel):
     accel = np.asarray(accel, dtype=float)
     if accel.shape != (3,) or not np.isfinite(accel).all():
@@ -129,12 +133,12 @@ def _imu_level_axes(accel):
 
 
 def corridor_clearance_3d(checked_depth, pair, camera, left_to_body, direction, *, body_accel=None):
-    """Require observed ground throughout the motion footprint."""
-    chassis = corridor_evidence(checked_depth, camera, left_to_body)
-    _, _, _, points = chassis_depth_points(checked_depth, camera, left_to_body)
+    """Require observed ground throughout the motion footprint and filter chassis-height hazards."""
+    row, col, z, points = chassis_depth_points(checked_depth, camera, left_to_body)
     level = _imu_level_axes(body_accel) if body_accel is not None else None
     if level is not None:
         points = points @ level.T
+    chassis = _corridor_evidence_from_points(row, col, z, points)
     right, down, forward = points.T
     floor = chassis_floor_height(points)
     roi = pair[0][180:420, 192:448]
@@ -144,15 +148,24 @@ def corridor_clearance_3d(checked_depth, pair, camera, left_to_body, direction, 
         required = {(x, z) for x in range(-4, 4) for z in range(-4, 4)
                     if .10 <= math.hypot((x+.5)*.1, (z+.5)*.1) <= .40}
         indices = np.floor(np.column_stack((right, forward))*10 + 1e-9).astype(int)
+        hazard_zone = required
+        hazard_indices = indices
     else:
         required = {(x, z) for x in range(3) for z in range(10)}
         indices = np.floor(np.column_stack((right+.15, forward-.20))*10 + 1e-9).astype(int)
+        # Check obstacles across full +-0.20 m wheel-leg body width (covering +-0.18 m physical wheels)
+        hazard_zone = {(x, z) for x in range(4) for z in range(11)}
+        hazard_indices = np.floor(np.column_stack((right+.20, forward-.15))*10 + 1e-9).astype(int)
     observed, hazards = set(), set()
     if floor is not None:
-        on_floor = np.abs(down-floor) <= .02
+        on_floor = np.abs(down-floor) <= .025
         cells, counts = np.unique(indices[on_floor], axis=0, return_counts=True)
         observed = {tuple(cell) for cell in cells[counts >= 15].tolist()} & required
-        hazards = {tuple(cell) for cell in indices[~on_floor].tolist()} & required
+        # Restrict hazards to chassis collision height (3..45 cm above floor) or drop-off pits (>4 cm below),
+        # requiring >=6 pixels per 10x10 cm cell so single-pixel stereo jitter or high tables/doorframes do not false-trip.
+        hazard_mask = ((down < floor - .03) & (down > floor - .45)) | (down > floor + .04)
+        h_cells, h_counts = np.unique(hazard_indices[hazard_mask], axis=0, return_counts=True)
+        hazards = {tuple(cell) for cell in h_cells[h_counts >= 6].tolist()} & hazard_zone
     unknown = required - observed
     clear = usable and not unknown and not hazards and (body_accel is None or level is not None)
     return clear, dict(chassis=chassis, required_motion_cells=len(required),

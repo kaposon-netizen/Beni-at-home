@@ -162,6 +162,24 @@ class DataManager:
                 continue
         return wavs
 
+    def _embodied_episodes(self):
+        ep_dir = self.root / "activity/embodied_episodes"
+        if ep_dir.is_symlink() or not ep_dir.is_dir():
+            return [], []
+        album_eps, log_eps = [], []
+        for item in ep_dir.iterdir():
+            if item.is_symlink() or not item.is_file() or item.suffix not in (".jsonl", ".npz"):
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}\.(?:jsonl|npz)", item.name):
+                continue
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            target = album_eps if item.name.startswith("moment_") else log_eps
+            target.append((st.st_mtime, item, st.st_size))
+        return album_eps, log_eps
+
     def usage(self):
         db = self.store.db
         moments, album_journal = self._album_entries()
@@ -171,18 +189,26 @@ class DataManager:
         orphan_clips = self._orphan_album_clips(journal_dirs)
         practice_takes = self._practice_takes()
         motion_wavs = self._motion_wavs()
+        album_eps, log_eps = self._embodied_episodes()
+        known_moment_prefixes = {m[:16] for m in (moments | moment_dirs) if len(m) >= 16}
+        orphan_album_eps = [
+            ep for ep in album_eps
+            if not any(ep[1].name.startswith(f"moment_{pref}_") for pref in known_moment_prefixes)
+        ]
         album_journal.update(moment_dirs | orphan_clips)
         logs = {r[0] for r in db.execute("SELECT id FROM family_log WHERE kind!='album'")}
         legacy.update(key for key in logs if not ID.fullmatch(key))
         log_dirs = journal_dirs - album_journal
         result = {
-            "album": {"records": len(moments | moment_dirs | orphan_clips) + len(practice_takes),
+            "album": {"records": len(moments | moment_dirs | orphan_clips) + len(practice_takes) + len(orphan_album_eps),
                       "bytes": sum(_directory_bytes(self.root / "moments" / i) for i in moment_dirs)
                                + sum(_directory_bytes(self.root / "journal" / i) for i in journal_dirs & album_journal)
-                               + sum(_directory_bytes(path) for _, path in practice_takes)},
-            "logs": {"records": len(logs | log_dirs) + len(motion_wavs),
+                               + sum(_directory_bytes(path) for _, path in practice_takes)
+                               + sum(size for _, _, size in album_eps)},
+            "logs": {"records": len(logs | log_dirs) + len(motion_wavs) + len(log_eps),
                      "bytes": sum(_directory_bytes(self.root / "journal" / i) for i in log_dirs)
-                              + sum(size for _, _, size in motion_wavs)},
+                              + sum(size for _, _, size in motion_wavs)
+                              + sum(size for _, _, size in log_eps)},
         }
         for table, column in (("scene_examples", "jpeg"), ("item_sightings", "jpeg"),
                               ("guard_checks", "CAST(details AS BLOB)"),
@@ -274,6 +300,7 @@ class DataManager:
             for table, key in (("record_members", "entry_id"), ("record_member_review", "entry_id"), ("family_log", "id")):
                 db.executemany(f"DELETE FROM {table} WHERE {key}=?", ((i,) for i in entries))
         extra_removed = 0
+        album_eps, log_eps = self._embodied_episodes()
         if category == "album":
             for stamp, take_dir in self._practice_takes():
                 if before is not None and stamp >= before:
@@ -287,6 +314,18 @@ class DataManager:
                 except OSError as error:
                     failures.add(take_dir.name)
                     removal_error = error
+            deleted_prefixes = tuple(f"moment_{m[:16]}_" for m in moments if len(m) >= 16)
+            for stamp, ep_path, _ in album_eps:
+                matched_deleted = bool(deleted_prefixes and ep_path.name.startswith(deleted_prefixes))
+                if before is not None and not matched_deleted and stamp >= before:
+                    continue
+                try:
+                    ep_path.unlink(missing_ok=True)
+                    if not matched_deleted:
+                        extra_removed += 1
+                except OSError as error:
+                    failures.add(ep_path.name)
+                    removal_error = error
         else:
             for stamp, wav_path, _ in self._motion_wavs():
                 if before is not None and stamp >= before:
@@ -296,6 +335,15 @@ class DataManager:
                     extra_removed += 1
                 except OSError as error:
                     failures.add(wav_path.name)
+                    removal_error = error
+            for stamp, ep_path, _ in log_eps:
+                if before is not None and stamp >= before:
+                    continue
+                try:
+                    ep_path.unlink(missing_ok=True)
+                    extra_removed += 1
+                except OSError as error:
+                    failures.add(ep_path.name)
                     removal_error = error
         count += extra_removed
         self._checkpoint()

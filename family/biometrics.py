@@ -63,18 +63,53 @@ def model_available(kind):
     return _runtime_for(base).is_file() and all((MODELS / name).is_file() for name in MODEL_FILES[base])
 
 
+def _trim_voice_pcm(data, sample_rate=48000):
+    """Bound long spoken turns (>8 s) to the highest-energy 8-second PCM16 window (<=900 KB)."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return data
+    rate = max(8000, int(sample_rate))
+    max_bytes = (min(900_000, 8 * rate * 2) // 2) * 2
+    if len(data) <= max_bytes:
+        return bytes(data)
+    even = memoryview(data)[: (len(data) // 2) * 2]
+    if len(even) <= max_bytes:
+        return bytes(even)
+    chunk_bytes = max(2, (rate * 2 // 2) * 2)
+    window_chunks = max(1, max_bytes // chunk_bytes)
+    energies = []
+    for off in range(0, len(even) - chunk_bytes + 1, chunk_bytes):
+        samples = array("h")
+        samples.frombytes(even[off : off + chunk_bytes])
+        # Stride by 8 samples for <0.2 ms energy scan across multi-second turns
+        sub = samples[::8]
+        energies.append(sum(s * s for s in sub) / max(1, len(sub)))
+    if len(energies) <= window_chunks:
+        return bytes(even[:max_bytes])
+    best_idx = max(
+        range(len(energies) - window_chunks + 1),
+        key=lambda idx: sum(energies[idx : idx + window_chunks]),
+    )
+    start = best_idx * chunk_bytes
+    return bytes(even[start : start + max_bytes])
+
+
 async def _run_biometric_worker(kind, data, sample_rate=48000):
     base = "face" if kind == "faces" else kind
     if not model_available(base):
         raise ValueError("Mac 尚未安装本机身份识别模型")
+    if kind == "voice":
+        data = _trim_voice_pcm(data, sample_rate)
     runtime = _runtime_for(kind)
     process = await asyncio.create_subprocess_exec(str(runtime), __file__, kind, str(sample_rate),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
         output, _ = await asyncio.wait_for(process.communicate(data), 5)
-        result = json.loads(output)
-        if process.returncode or "error" in result:
-            raise ValueError(result.get("error", "本机身份识别失败"))
+        try:
+            result = json.loads(output)
+        except ValueError:
+            raise ValueError("本机身份识别失败") from None
+        if not isinstance(result, dict) or process.returncode or "error" in result:
+            raise ValueError(result.get("error", "本机身份识别失败") if isinstance(result, dict) else "本机身份识别失败")
         return result
     finally:
         if process.returncode is None:

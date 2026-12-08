@@ -1,5 +1,6 @@
 """Landmark-verified household inspections and local incident records."""
 import asyncio
+from contextlib import suppress
 from datetime import datetime
 import re
 import time
@@ -50,7 +51,8 @@ class HouseholdGuardian:
 
     @property
     def config(self):
-        stored = self.hub.studio.data.get("guardian", {})
+        raw = self.hub.studio.data.get("guardian")
+        stored = raw if isinstance(raw, dict) else {}
         return {key: stored.get(key, default) for key, default in GUARD_DEFAULT.items()}
 
     @property
@@ -257,6 +259,9 @@ class HouseholdGuardian:
             media = self.hub.journal.archive(frame, {"title": title, "theme": "家庭卫士巡检",
                 "place": point, "room": result.get("room"), "objects": result.get("objects", []),
                 "warning": {"title": title, "detail": evidence, "code": code}}, "risk", connection=connection)
+        if embodied := getattr(self.hub, "embodied", None):
+            with suppress(Exception):
+                embodied.audit_guardian_checkpoint(point, status, code)
         binding = self.clawbot_binding()
         enabled = {"clawbot": bool(binding[0]), "sms": settings["sms_enabled"]}
         statuses = {

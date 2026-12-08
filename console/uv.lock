@@ -157,12 +157,14 @@ wheels = [
 
 [[package]]
 name = "beni-console"
-version = "1.1.0"
+version = "1.2.0"
 source = { virtual = "." }
 dependencies = [
     { name = "aiohttp" },
     { name = "cryptography" },
     { name = "eclipse-zenoh" },
+    { name = "numpy" },
+    { name = "opencv-python-headless" },
     { name = "protobuf" },
 ]
 
@@ -177,7 +179,9 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.11,<4" },
     { name = "cryptography", specifier = ">=46" },
     { name = "eclipse-zenoh", specifier = ">=1.6,<2" },
+    { name = "numpy", specifier = ">=2.5.5" },
     { name = "numpy", marker = "extra == 'navigation'", specifier = ">=2.5.5" },
+    { name = "opencv-python-headless", specifier = ">=5.1.0.95" },
     { name = "opencv-python-headless", marker = "extra == 'navigation'", specifier = ">=5.1.0.95" },
     { name = "protobuf", specifier = ">=6,<8" },
 ]

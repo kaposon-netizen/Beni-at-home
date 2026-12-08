@@ -1,6 +1,7 @@
 """One local exhibition round. The question is disclosed only after the walk."""
 from workflows import check_workflow
 import asyncio
+from contextlib import suppress
 import re
 import secrets
 import sqlite3
@@ -73,6 +74,9 @@ class ObjectHunt:
         self.hub.activity.record("navigation", "hunt_waypoint", "family", "confirmed",
                                  phase=phase, tag=tag, steps=hop["steps"],
                                  distance_m=hop["distance_m"], bearing_deg=hop["bearing_deg"])
+        if embodied := getattr(self.hub, "embodied", None):
+            with suppress(Exception):
+                embodied.audit_waypoint_hop(phase, tag, arrival)
         return hop
 
     def show(self, jpeg=None, kind=None):

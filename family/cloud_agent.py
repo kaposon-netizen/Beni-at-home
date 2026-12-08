@@ -233,12 +233,16 @@ def load_cloud_agent(data_dir):
 def configured_cloud_agent(config):
     if config.get("enabled") is not True:
         return None
+    provider = config.get("provider") or "ark"
+    if not isinstance(provider, str) or provider.strip() not in CLOUD_PROVIDERS:
+        raise ValueError("invalid provider")
+    provider = provider.strip()
     model = config.get("model")
     voice_tts = None
-    key = (config.get("api_key") or os.environ.get("BENI_ARK_API_KEY", "")).strip()
+    key = (config.get("api_key") or (os.environ.get("BENI_ARK_API_KEY", "") if provider == "ark" else "")).strip()
     if not isinstance(model,str) or not model.strip() or len(key) < 12:
         raise ValueError("missing setting")
-    voice_model = config.get("voice_model") or CLOUD_VOICE_MODEL
+    voice_model = config.get("voice_model") or (CLOUD_VOICE_MODEL if provider == "ark" else model)
     if not isinstance(voice_model, str) or not voice_model.strip():
         raise ValueError("invalid voice model")
     if config.get("voice_tts") == "seed-bidirection":
@@ -248,4 +252,4 @@ def configured_cloud_agent(config):
         token = config.get("tts_token") or os.environ.get("VOLC_TTS_ACCESS_TOKEN")
         if app_id and token:
             voice_tts = SeedVoice(app_id, token)
-    return ArkAgent(model.strip(),key,voice_model=voice_model.strip(),voice_tts=voice_tts)
+    return ArkAgent(model.strip(), key, voice_model=voice_model.strip(), voice_tts=voice_tts, provider=provider)

@@ -101,7 +101,7 @@ fi
 if [ "${1:-}" = "--pet" ]; then
     runtime="$data_dir/pet-tts-venv"
     if [ ! -x "$runtime/bin/python" ]; then
-        uv venv --python /opt/homebrew/bin/python3.12 "$runtime"
+        uv venv --python 3.12 "$runtime"
     fi
     uv pip install --python "$runtime/bin/python" 'mlx-audio==0.6.8'
     "$runtime/bin/python" - "$data_dir/pet-tts-model" <<'PY'

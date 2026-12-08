@@ -129,7 +129,8 @@ async def upload_evidence(ticket, filekey, encrypted):
 class ClawBot:
     def __init__(self, studio, dispatch):
         self.studio, self.dispatch = studio, dispatch
-        self.account = dict(studio.data.get("clawbot", {}))
+        raw_account = studio.data.get("clawbot")
+        self.account = dict(raw_account) if isinstance(raw_account, dict) else {}
         self.listen_task = self.bind_task = None
         self.evidence_task = None
         self.binding_lock = asyncio.Lock()
